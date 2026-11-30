@@ -578,9 +578,19 @@ class ApprovalDecisionReconciler:
                     (str(inherited_task_id),),
                 ).fetchone()
                 if inherited is not None and str(inherited["status"]) in {
-                    "ready", "in_progress", "running",
+                    "ready", "in_progress", "running", "todo", "scheduled", "blocked",
                 }:
-                    return str(inherited["id"])
+                    if str(inherited["status"]) not in {"todo", "scheduled", "blocked"}:
+                        return str(inherited["id"])
+                    from gateway.github_approval_broker import GitHubApprovalBroker
+
+                    if GitHubApprovalBroker._matches_parked_approved_task(
+                        idempotency_key=inherited["idempotency_key"], body=inherited["body"],
+                        proposal_key=str(row["predecessor_proposal_key"]),
+                        item_key=str(row["item_key"]),
+                        contract_digest_sha256=str(row["contract_digest_sha256"]),
+                    ):
+                        return str(inherited["id"])
                 if (inherited is not None and str(inherited["status"]) == "blocked"
                         and row["predecessor_proposal_key"] is not None):
                     from gateway.github_approval_broker import GitHubApprovalBroker

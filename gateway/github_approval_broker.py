@@ -311,6 +311,18 @@ class GitHubApprovalBroker:
         )
 
     @staticmethod
+    def _matches_parked_approved_task(
+        *, idempotency_key: object, body: object, proposal_key: str,
+        item_key: str, contract_digest_sha256: str,
+    ) -> bool:
+        """Parked custody requires the original durable approval identity."""
+        lines = set(str(body or "").splitlines())
+        return (str(idempotency_key) == f"github-approval:{proposal_key}"
+                and f"Item: `{item_key}`" in lines
+                and f"Contract digest: `{contract_digest_sha256}`" in lines
+                and f"Proposal key: `{proposal_key}`" in lines)
+
+    @staticmethod
     def _body_contains_item_key(body: object, item_key: str) -> bool:
         return re.search(
             rf"(?<![A-Za-z0-9_.#/-]){re.escape(item_key)}(?![A-Za-z0-9_.#/-])",
@@ -680,15 +692,30 @@ class GitHubApprovalBroker:
         for candidate in candidates:
             if self._authority_question(str(candidate["question"])) != normalized:
                 continue
+            predecessor_key = str(candidate["proposal_key"])
             predecessor_task_id = str(candidate["task_id"])
             task_id = predecessor_task_id
             continuation_key: Optional[str] = None
             external_blocked_anchor = False
+            parked_anchor = False
             try:
                 with sqlite3.connect(f"file:{Path(kanban_path)}?mode=ro", uri=True) as kanban:
                     task = kanban.execute(
                         "SELECT status FROM tasks WHERE id=?", (predecessor_task_id,)
                     ).fetchone()
+                    if (task is not None and str(task[0]) in {"todo", "scheduled", "blocked"}
+                            and {"idempotency_key", "body"}.issubset({
+                                column[1] for column in kanban.execute("PRAGMA table_info(tasks)")
+                            })):
+                        parked = kanban.execute(
+                            "SELECT idempotency_key,body FROM tasks WHERE id=?",
+                            (predecessor_task_id,),
+                        ).fetchone()
+                        parked_anchor = self._matches_parked_approved_task(
+                            idempotency_key=parked[0], body=parked[1],
+                            proposal_key=str(candidate["proposal_key"]),
+                            item_key=proposal.item_key,
+                            contract_digest_sha256=proposal.contract_digest_sha256)
                     if task is not None and str(task[0]) == "blocked":
                         with self._connect() as db:
                             binding = db.execute(
@@ -729,7 +756,7 @@ class GitHubApprovalBroker:
             if (task is None or (
                     str(task[0]) not in {"ready", "in_progress", "running"}
                     and task_id == predecessor_task_id
-                    and not external_blocked_anchor)):
+                    and not external_blocked_anchor and not parked_anchor)):
                 continue
             try:
                 descendant = ancestry_checker(
@@ -751,7 +778,7 @@ class GitHubApprovalBroker:
                     live_task = kanban_guard.execute(
                         "SELECT status,idempotency_key FROM tasks WHERE id=?", (task_id,)
                     ).fetchone()
-                elif external_blocked_anchor:
+                elif external_blocked_anchor or parked_anchor:
                     live_task = kanban_guard.execute(
                         "SELECT status,block_kind,idempotency_key,body FROM tasks WHERE id=?",
                         (task_id,),
@@ -771,9 +798,19 @@ class GitHubApprovalBroker:
                         contract_digest_sha256=proposal.contract_digest_sha256,
                     )
                 )
+                parked_anchor_still_valid = bool(
+                    parked_anchor and task_id == predecessor_task_id
+                    and live_task is not None
+                    and str(live_task[0]) in {"todo", "scheduled", "blocked"}
+                    and self._matches_parked_approved_task(
+                        idempotency_key=live_task[2], body=live_task[3],
+                        proposal_key=predecessor_key,
+                        item_key=proposal.item_key,
+                        contract_digest_sha256=proposal.contract_digest_sha256))
                 if (live_task is None
                         or (str(live_task[0]) not in {"ready", "in_progress", "running"}
-                            and not external_anchor_still_valid)
+                            and not external_anchor_still_valid
+                            and not parked_anchor_still_valid)
                         or (continuation_key is not None
                             and (live_predecessor is None
                                  or str(live_predecessor[0]) != "blocked"

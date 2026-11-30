@@ -159,6 +159,83 @@ def test_inherited_successor_reuses_canonical_task_and_records_lineage(tmp_path)
     assert ledger[-1]["inherited_task_id"] == canonical_task
 
 
+@pytest.mark.parametrize("parked_status", ["todo", "scheduled", "blocked"])
+def test_issue_outcome_descendant_inherits_parked_canonical_task(tmp_path, parked_status):
+    reconciler = _reconciler(tmp_path, _live())
+    original = f"Approve final outcome\nHead: {HEAD}\nRisk: bounded"
+    with reconciler._connect() as db:
+        db.execute("UPDATE github_approval_proposals SET question=?", (original,))
+    canonical = reconciler.reconcile()[0].task_id
+    conn = connect_kanban(tmp_path / "kanban.db")
+    try:
+        conn.execute("UPDATE tasks SET status=? WHERE id=?", (parked_status, canonical))
+        conn.commit()
+    finally:
+        conn.close()
+    successor = ApprovalProposal(ITEM, "7" * 40, DIGEST)
+    broker = GitHubApprovalBroker(tmp_path / "broker.db", instance_id="test")
+    outcome = broker.try_inherit_successor(
+        successor, question=original.replace(HEAD, successor.head_sha),
+        session_key="github:new", chat_id="42", authorized_user_id="7",
+        destination_id="telegram-bot:test", thread_id=None,
+        kanban_path=tmp_path / "kanban.db",
+        ancestry_checker=lambda item, old, new: (item, old, new) ==
+        (ITEM, HEAD, successor.head_sha),
+    )
+    assert outcome is not None and outcome.action == "inherited"
+    reconciler.live_reader = lambda _item: _live(head=successor.head_sha)
+    assert reconciler.reconcile()[0].task_id == canonical
+    assert len(_task_rows(tmp_path / "kanban.db")) == 1
+    assert _task_rows(tmp_path / "kanban.db")[0]["status"] == parked_status
+    assert broker.observe(successor)["state"] == "answered"
+    next_head = "8" * 40
+    newest = ApprovalProposal(ITEM, next_head, DIGEST)
+    repeated = broker.try_inherit_successor(
+        newest, question=original.replace(HEAD, next_head), session_key="github:next",
+        chat_id="42", authorized_user_id="7", destination_id="telegram-bot:test",
+        thread_id=None, kanban_path=tmp_path / "kanban.db",
+        ancestry_checker=lambda item, old, new: item == ITEM and new == next_head
+        and old in {HEAD, successor.head_sha},
+    )
+    assert repeated is not None and repeated.action == "inherited"
+    reconciler.live_reader = lambda _item: _live(head=next_head)
+    assert reconciler.reconcile()[0].task_id == canonical
+    assert len(_task_rows(tmp_path / "kanban.db")) == 1
+
+
+@pytest.mark.parametrize("alteration", ["scope", "digest", "ancestry", "closed", "binding"])
+def test_parked_outcome_inheritance_fails_closed_on_changed_authority_or_proof(tmp_path, alteration):
+    reconciler = _reconciler(tmp_path, _live())
+    original = f"Approve final outcome\nHead: {HEAD}\nRisk: bounded"
+    with reconciler._connect() as db:
+        db.execute("UPDATE github_approval_proposals SET question=?", (original,))
+    canonical = reconciler.reconcile()[0].task_id
+    conn = connect_kanban(tmp_path / "kanban.db")
+    try:
+        conn.execute("UPDATE tasks SET status='scheduled' WHERE id=?", (canonical,))
+        if alteration == "binding":
+            conn.execute("UPDATE tasks SET idempotency_key='unrelated' WHERE id=?", (canonical,))
+        conn.commit()
+    finally:
+        conn.close()
+    if alteration == "closed":
+        with reconciler._connect() as db:
+            db.execute("UPDATE github_approval_proposals SET origin_status='closed'")
+    successor = ApprovalProposal(ITEM, "7" * 40, "9" * 64 if alteration == "digest" else DIGEST)
+    broker = GitHubApprovalBroker(tmp_path / "broker.db", instance_id="test")
+    question = original.replace(HEAD, successor.head_sha)
+    if alteration == "scope":
+        question = question.replace("Risk: bounded", "Risk: expanded")
+    assert broker.try_inherit_successor(
+        successor, question=question, session_key="github:new", chat_id="42",
+        authorized_user_id="7", destination_id="telegram-bot:test", thread_id=None,
+        kanban_path=tmp_path / "kanban.db",
+        ancestry_checker=lambda *_: alteration != "ancestry",
+    ) is None
+    assert broker.observe(successor) is None
+    assert len(_task_rows(tmp_path / "kanban.db")) == 1
+
+
 def test_replay_after_ledger_append_without_receipt_creates_no_duplicate(tmp_path):
     reconciler = _reconciler(tmp_path, _live())
     reconciler.reconcile(stop_after="ledger")
