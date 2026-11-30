@@ -3965,13 +3965,15 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         return await self._send_prompt(
             "send_clarify", chat_id, metadata, build, parse_mode=ParseMode.HTML, thread_id=self._metadata_thread_id(metadata))
 
-    def approval_callback_binding(self, clarify_id: str, session_key: str) -> bool:
+    def approval_callback_binding(self, clarify_id: str, session_key: str,
+                                  message_id: str | None = None) -> bool:
         prompt = self._approval_clarify_state.get(clarify_id)
         return bool(
             prompt is not None
             and prompt.session_key == session_key
             and prompt.chat_id is not None
             and prompt.message_id is not None
+            and (message_id is None or str(prompt.message_id) == str(message_id))
         )
 
     def approval_destination_identity(self, clarify_id: Optional[str] = None) -> Optional[str]:

@@ -100,8 +100,9 @@ async def publish_pending(store: GateStore, adapter: Any, *, limit: int = 16) ->
             state = store.delivery(
                 key, success=bool(result.success) or not bool(getattr(result, "definitely_not_sent", False)),
                 message_id=result.message_id,
-                bound=adapter.approval_callback_binding(clarify_id, f"kanban:{gate.task_id}")
-                if result.success else False,
+                bound=adapter.approval_callback_binding(
+                    clarify_id, f"kanban:{gate.task_id}", str(result.message_id))
+                if result.success and result.message_id else False,
                 destination_id=adapter.approval_destination_identity(clarify_id),
                 error=getattr(result, "error", None))
         except Exception:

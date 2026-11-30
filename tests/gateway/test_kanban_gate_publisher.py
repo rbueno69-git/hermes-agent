@@ -33,6 +33,7 @@ class Adapter:
         self.success, self.message_id, self.bound, self.raises = success, message_id, bound, raises
         self.definitely_not_sent = definitely_not_sent
         self.sent = []
+        self.binding_message_id = message_id
 
     async def send_clarify(self, **kwargs):
         self.sent.append(kwargs)
@@ -42,8 +43,8 @@ class Adapter:
                                     "error": "rejected" if not self.success else None,
                                     "definitely_not_sent": self.definitely_not_sent})()
 
-    def approval_callback_binding(self, clarify_id, session_key):
-        return self.bound
+    def approval_callback_binding(self, clarify_id, session_key, message_id=None):
+        return self.bound and message_id == self.binding_message_id
 
     def approval_destination_identity(self, clarify_id=None):
         return "telegram-bot:9"
@@ -82,6 +83,23 @@ async def test_gateway_failed_or_ambiguous_delivery(pending, adapter, state):
         with connect(store.path) as db:
             assert any("delivery_unknown" in row[0] for row in db.execute(
                 "SELECT body FROM task_comments WHERE task_id=?", (g.task_id,)))
+
+
+@pytest.mark.asyncio
+async def test_receipt_must_match_callback_message_id(pending):
+    store, g = pending
+    adapter = Adapter(message_id="88")
+    assert await publish_pending(store, adapter) == ["active"]
+    assert store.get(g.key())["callback_bound"] == 1
+
+
+@pytest.mark.asyncio
+async def test_wrong_callback_message_id_stays_unknown(pending):
+    store, g = pending
+    adapter = Adapter(message_id="88")
+    adapter.binding_message_id = "87"
+    assert await publish_pending(store, adapter) == ["unknown"]
+    assert store.get(g.key())["callback_bound"] == 0
 
 
 @pytest.mark.asyncio
