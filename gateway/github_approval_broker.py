@@ -623,6 +623,110 @@ class GitHubApprovalBroker:
             kanban_guard.close()
 
 
+    def bind_issue_outcome(self, *, predecessor_proposal_key: str, canonical_task_id: str,
+                           kanban_path: Path, ancestry_checker: Callable[[str, str, str], bool]) -> None:
+        """Persist one verified outcome task behind the latest done duplicate approval."""
+        with self._connect() as db:
+            approved = db.execute(
+                """SELECT p.*,r.task_id FROM github_approval_proposals p
+                   JOIN github_approval_decisions d USING(proposal_key)
+                   JOIN github_approval_reconciliations r USING(decision_id)
+                   WHERE p.proposal_key=? AND p.state='answered' AND p.response='Approve'
+                     AND d.response='Approve' AND r.outcome='approved'
+                     AND COALESCE(p.origin_status,'') NOT IN ('closed','merged','superseded')""",
+                (predecessor_proposal_key,),
+            ).fetchone()
+            if approved is None or db.execute(
+                "SELECT proposal_key FROM github_approval_proposals WHERE item_key=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                (approved['item_key'],),
+            ).fetchone()[0] != predecessor_proposal_key:
+                raise ValueError('latest open approval required')
+            item, digest, head = (str(approved[k]) for k in ('item_key', 'contract_digest_sha256', 'head_sha'))
+            with sqlite3.connect(f'file:{Path(kanban_path)}?mode=ro', uri=True) as board:
+                duplicate = board.execute('SELECT status FROM tasks WHERE id=?', (approved['task_id'],)).fetchone()
+                canonical = board.execute(
+                    'SELECT status,idempotency_key,body,completion_contract FROM tasks WHERE id=?',
+                    (canonical_task_id,),
+                ).fetchone()
+                run = board.execute(
+                    "SELECT status,outcome,metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+                    (approved['task_id'],),
+                ).fetchone()
+            if (duplicate is None or duplicate[0] != 'done' or canonical is None
+                    or canonical[0] not in _NONTERMINAL_TASK_STATUSES or canonical[3] != 'local-only'
+                    or canonical_task_id == approved['task_id']):
+                raise ValueError('done duplicate and nonterminal canonical task required')
+            try:
+                receipt = json.loads(run[2]) if run and run[2] else {}
+            except (TypeError, ValueError):
+                receipt = {}
+            if (not run or run[0] != 'done' or run[1] != 'completed'
+                    or not isinstance(receipt, dict)
+                    or canonical_task_id not in {receipt.get('duplicate_of'), receipt.get('canonical_continuation')}
+                    or receipt.get('approved_head') != head
+                    or (receipt.get('contract_digest') is not None and receipt['contract_digest'] != digest)
+                    or (receipt.get('effects_performed') is not None and receipt['effects_performed'] != [])
+                    or receipt.get('external_effects_performed') is not False):
+                raise ValueError('canonical duplicate receipt missing or inconsistent')
+            key = str(canonical[1] or '')
+            source_head = None
+            if key.startswith(f'github-approved:{item}:'):
+                parts = key[len(f'github-approved:{item}:'):].split(':')
+                if (len(parts) == 4 and re.fullmatch(r'[0-9a-f]{40}', parts[0]) and parts[1] == digest
+                        and parts[2] == 'isolated-model-access' and re.fullmatch(r'[0-9a-f]{64}', parts[3])
+                        and self._body_contains_item_key(canonical[2], item) and digest in str(canonical[2])):
+                    source_head = parts[0]
+            elif key.startswith('github-approval:'):
+                source_key = key.removeprefix('github-approval:')
+                source = db.execute(
+                    """SELECT p.head_sha,p.question,r.task_id FROM github_approval_proposals p
+                       JOIN github_approval_decisions d USING(proposal_key)
+                       JOIN github_approval_reconciliations r USING(decision_id)
+                       WHERE p.proposal_key=? AND p.item_key=? AND p.contract_digest_sha256=?
+                         AND p.executor=? AND p.response='Approve' AND d.response='Approve'
+                         AND r.outcome='approved'""",
+                    (source_key, item, digest, approved['executor']),
+                ).fetchone()
+                if (source is not None and str(source['task_id']) == canonical_task_id
+                        and self._authority_question(source['question']) == self._authority_question(approved['question'])
+                        and self._matches_parked_approved_task(
+                            idempotency_key=key, body=canonical[2], proposal_key=source_key,
+                            item_key=item, contract_digest_sha256=digest)):
+                    source_head = str(source['head_sha'])
+            if source_head is None:
+                raise ValueError('unproven canonical task identity')
+            sources = db.execute(
+                """SELECT p.question FROM github_approval_proposals p
+                   JOIN github_approval_decisions d USING(proposal_key)
+                   JOIN github_approval_reconciliations r USING(decision_id)
+                   WHERE p.item_key=? AND p.head_sha=? AND p.contract_digest_sha256=?
+                     AND p.executor=? AND p.response='Approve' AND d.response='Approve'
+                     AND r.outcome='approved'""",
+                (item, source_head, digest, approved['executor']),
+            ).fetchall()
+            if not sources:
+                raise ValueError('canonical source approval missing')
+            # A later explicit approval may narrow or replace the original task's
+            # authority. The latest approved question, not its superseded source,
+            # governs successors; the duplicate receipt pins their task identity.
+            if source_head != head and not ancestry_checker(item, source_head, head):
+                raise ValueError('canonical head is not ancestral')
+            record = (predecessor_proposal_key, item, digest, str(approved['executor']),
+                      self._authority_question(approved['question']), head,
+                      str(approved['task_id']), canonical_task_id, key, source_head,
+                      hashlib.sha256(str(canonical[2]).encode()).hexdigest())
+            db.execute("""CREATE TABLE IF NOT EXISTS github_approval_issue_outcomes (
+                predecessor_proposal_key TEXT PRIMARY KEY, item_key TEXT NOT NULL UNIQUE,
+                contract_digest_sha256 TEXT NOT NULL, executor TEXT NOT NULL,
+                authority_question TEXT NOT NULL, approved_head_sha TEXT NOT NULL,
+                duplicate_task_id TEXT NOT NULL, canonical_task_id TEXT NOT NULL UNIQUE,
+                canonical_idempotency_key TEXT NOT NULL, canonical_head_sha TEXT NOT NULL,
+                canonical_body_sha256 TEXT NOT NULL)""")
+            db.execute('INSERT OR IGNORE INTO github_approval_issue_outcomes VALUES(?,?,?,?,?,?,?,?,?,?,?)', record)
+            persisted = db.execute('SELECT * FROM github_approval_issue_outcomes WHERE item_key=?', (item,)).fetchone()
+            if persisted is None or tuple(persisted) != record:
+                raise ValueError('conflicting canonical outcome binding')
+
     def try_inherit_successor(
         self,
         proposal: ApprovalProposal,
@@ -635,6 +739,7 @@ class GitHubApprovalBroker:
         thread_id: Optional[str],
         kanban_path: Path,
         ancestry_checker: Callable[[str, str, str], bool],
+        issue_outcome: bool = False,
     ) -> Optional[RequestOutcome]:
         """Project a proven internal descendant onto the existing approved task.
 
@@ -689,6 +794,65 @@ class GitHubApprovalBroker:
                  proposal.executor, proposal.head_sha),
             ).fetchall()
         normalized = self._authority_question(question)
+        with self._connect() as db:
+            binding = (db.execute(
+                'SELECT * FROM github_approval_issue_outcomes WHERE item_key=?', (proposal.item_key,),
+            ).fetchone() if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='github_approval_issue_outcomes'"
+            ).fetchone() else None)
+        if binding is None and issue_outcome and candidates:
+            # Only the latest approved decision may bind an outcome; never infer
+            # identity from task prose or from an arbitrary older proposal.
+            anchor = candidates[0]
+            with self._connect() as db:
+                latest = db.execute(
+                    "SELECT proposal_key FROM github_approval_proposals WHERE item_key=? "
+                    "ORDER BY created_at DESC,rowid DESC LIMIT 1", (proposal.item_key,),
+                ).fetchone()
+            if latest is not None and latest[0] == anchor['proposal_key']:
+                try:
+                    with sqlite3.connect(f'file:{Path(kanban_path)}?mode=ro', uri=True) as board:
+                        receipts = board.execute(
+                            "SELECT metadata FROM task_runs WHERE task_id=? AND status='done' "
+                            "AND outcome='completed' ORDER BY id DESC LIMIT 1",
+                            (anchor['task_id'],),
+                        ).fetchall()
+                    receipt = json.loads(receipts[0][0]) if receipts and receipts[0][0] else {}
+                    ids = {receipt.get('duplicate_of'), receipt.get('canonical_continuation')}
+                    ids.discard(None)
+                    if len(ids) == 1:
+                        self.bind_issue_outcome(
+                            predecessor_proposal_key=str(anchor['proposal_key']),
+                            canonical_task_id=str(ids.pop()), kanban_path=kanban_path,
+                            ancestry_checker=ancestry_checker,
+                        )
+                        with self._connect() as db:
+                            binding = db.execute(
+                                'SELECT * FROM github_approval_issue_outcomes WHERE item_key=?',
+                                (proposal.item_key,),
+                            ).fetchone()
+                except (ValueError, sqlite3.Error, TypeError, KeyError):
+                    logger.info('Issue outcome could not be uniquely bound for %s', proposal.item_key)
+        if binding is not None and not issue_outcome:
+            return None
+        if binding is not None:
+            if (binding['contract_digest_sha256'] != proposal.contract_digest_sha256
+                    or binding['executor'] != proposal.executor
+                    or binding['authority_question'] != normalized):
+                return None
+            try:
+                with sqlite3.connect(f'file:{Path(kanban_path)}?mode=ro', uri=True) as board:
+                    bound = board.execute(
+                        'SELECT status,idempotency_key,body,completion_contract FROM tasks WHERE id=?',
+                        (binding['canonical_task_id'],),
+                    ).fetchone()
+                if (bound is None or bound[0] not in _NONTERMINAL_TASK_STATUSES
+                        or bound[1] != binding['canonical_idempotency_key']
+                        or bound[3] != 'local-only'
+                        or hashlib.sha256(str(bound[2]).encode()).hexdigest() != binding['canonical_body_sha256']):
+                    return None
+            except sqlite3.Error:
+                return None
         for candidate in candidates:
             if self._authority_question(str(candidate["question"])) != normalized:
                 continue
@@ -698,11 +862,31 @@ class GitHubApprovalBroker:
             continuation_key: Optional[str] = None
             external_blocked_anchor = False
             parked_anchor = False
+            outcome_anchor = bool(binding is not None
+                and str(binding['contract_digest_sha256']) == proposal.contract_digest_sha256
+                and str(binding['executor']) == proposal.executor
+                and str(binding['authority_question']) == normalized
+                and str(binding['duplicate_task_id']) == predecessor_task_id
+                and str(binding['predecessor_proposal_key']) == predecessor_key
+                and str(binding['approved_head_sha']) == str(candidate['head_sha']))
+            if outcome_anchor:
+                task_id = str(binding['canonical_task_id'])
             try:
                 with sqlite3.connect(f"file:{Path(kanban_path)}?mode=ro", uri=True) as kanban:
                     task = kanban.execute(
                         "SELECT status FROM tasks WHERE id=?", (predecessor_task_id,)
                     ).fetchone()
+                    if outcome_anchor:
+                        target = kanban.execute(
+                            'SELECT status,idempotency_key,body,completion_contract FROM tasks WHERE id=?', (task_id,)
+                        ).fetchone()
+                        outcome_anchor = bool(task and task[0] == 'done' and target
+                            and target[0] in _NONTERMINAL_TASK_STATUSES
+                            and target[1] == binding['canonical_idempotency_key']
+                            and target[3] == 'local-only'
+                            and hashlib.sha256(str(target[2]).encode()).hexdigest() == binding['canonical_body_sha256'])
+                        if not outcome_anchor:
+                            continue
                     if (task is not None and str(task[0]) in {"todo", "scheduled", "blocked"}
                             and {"idempotency_key", "body"}.issubset({
                                 column[1] for column in kanban.execute("PRAGMA table_info(tasks)")
@@ -718,7 +902,7 @@ class GitHubApprovalBroker:
                             contract_digest_sha256=proposal.contract_digest_sha256)
                     if task is not None and str(task[0]) == "blocked":
                         with self._connect() as db:
-                            binding = db.execute(
+                            continuation_binding = db.execute(
                                 """SELECT continuation_task_id,continuation_idempotency_key
                                    FROM github_approval_continuations
                                    WHERE predecessor_proposal_key=? AND predecessor_task_id=?
@@ -727,16 +911,16 @@ class GitHubApprovalBroker:
                                 (str(candidate["proposal_key"]), predecessor_task_id,
                                  proposal.item_key, proposal.contract_digest_sha256),
                             ).fetchone()
-                        if binding is not None:
+                        if continuation_binding is not None:
                             continuation = kanban.execute(
                                 "SELECT status,idempotency_key FROM tasks WHERE id=?",
-                                (str(binding["continuation_task_id"]),),
+                                (str(continuation_binding["continuation_task_id"]),),
                             ).fetchone()
                             if (continuation is not None
                                     and str(continuation[0]) in {"ready", "in_progress", "running"}
-                                    and str(continuation[1]) == str(binding["continuation_idempotency_key"])):
-                                task_id = str(binding["continuation_task_id"])
-                                continuation_key = str(binding["continuation_idempotency_key"])
+                                    and str(continuation[1]) == str(continuation_binding["continuation_idempotency_key"])):
+                                task_id = str(continuation_binding["continuation_task_id"])
+                                continuation_key = str(continuation_binding["continuation_idempotency_key"])
                         if continuation_key is None:
                             anchored = kanban.execute(
                                 "SELECT block_kind,idempotency_key,body FROM tasks WHERE id=?",
@@ -753,7 +937,7 @@ class GitHubApprovalBroker:
                             )
             except sqlite3.Error:
                 return None
-            if (task is None or (
+            if (task is None or (not outcome_anchor and
                     str(task[0]) not in {"ready", "in_progress", "running"}
                     and task_id == predecessor_task_id
                     and not external_blocked_anchor and not parked_anchor)):
@@ -774,7 +958,11 @@ class GitHubApprovalBroker:
                 live_predecessor = kanban_guard.execute(
                     "SELECT status FROM tasks WHERE id=?", (predecessor_task_id,)
                 ).fetchone()
-                if continuation_key is not None:
+                if outcome_anchor:
+                    live_task = kanban_guard.execute(
+                        'SELECT status,idempotency_key,body,completion_contract FROM tasks WHERE id=?', (task_id,)
+                    ).fetchone()
+                elif continuation_key is not None:
                     live_task = kanban_guard.execute(
                         "SELECT status,idempotency_key FROM tasks WHERE id=?", (task_id,)
                     ).fetchone()
@@ -810,7 +998,13 @@ class GitHubApprovalBroker:
                 if (live_task is None
                         or (str(live_task[0]) not in {"ready", "in_progress", "running"}
                             and not external_anchor_still_valid
-                            and not parked_anchor_still_valid)
+                            and not parked_anchor_still_valid and not (outcome_anchor
+                                and str(live_task[0]) in _NONTERMINAL_TASK_STATUSES))
+                        or (outcome_anchor and (live_predecessor is None
+                            or live_predecessor[0] != 'done'
+                            or live_task[1] != binding['canonical_idempotency_key']
+                            or live_task[3] != 'local-only'
+                            or hashlib.sha256(str(live_task[2]).encode()).hexdigest() != binding['canonical_body_sha256']))
                         or (continuation_key is not None
                             and (live_predecessor is None
                                  or str(live_predecessor[0]) != "blocked"
@@ -864,6 +1058,9 @@ class GitHubApprovalBroker:
                             or predecessor["origin_status"] in {"closed", "merged", "superseded"}
                             or predecessor["outcome"] != "approved"
                             or str(predecessor["task_id"]) != predecessor_task_id
+                            or (outcome_anchor and (binding['item_key'] != proposal.item_key
+                                or binding['contract_digest_sha256'] != proposal.contract_digest_sha256
+                                or binding['authority_question'] != normalized))
                             or (continuation_key is not None and (
                                 predecessor["blocker_class"] != "internal"
                                 or str(predecessor["continuation_task_id"]) != task_id

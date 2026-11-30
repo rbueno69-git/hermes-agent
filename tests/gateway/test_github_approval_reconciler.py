@@ -236,6 +236,109 @@ def test_parked_outcome_inheritance_fails_closed_on_changed_authority_or_proof(t
     assert len(_task_rows(tmp_path / "kanban.db")) == 1
 
 
+@pytest.mark.parametrize("kind", ["continuation", "older-task", "forged"])
+@pytest.mark.parametrize("auto", [False, True])
+def test_done_latest_approval_reuses_canonical_issue_task_for_two_heads(tmp_path, kind, auto):
+    reconciler = _reconciler(tmp_path, _live())
+    question = f"Approve issue outcome\nItem: {ITEM}\nHead: {HEAD}\nDigest: {DIGEST}\nRisk: bounded\nScope: local\nLimits: no new effects"
+    with reconciler._connect() as db:
+        db.execute("UPDATE github_approval_proposals SET question=?", (question,))
+    latest_task = reconciler.reconcile()[0].task_id
+    broker = GitHubApprovalBroker(tmp_path / "broker.db", instance_id="test")
+    predecessor_key = "5a58c9c3eb18111bc0447af6670dd297ef2cca653ca80620e8868d29460e3a50"
+    from hermes_cli.kanban_db import create_task
+    source_head = "6" * 40 if kind == "older-task" else HEAD
+    source_key = "a" * 64 if kind == "older-task" else predecessor_key
+    conn = connect_kanban(tmp_path / "kanban.db")
+    try:
+        conn.execute("UPDATE tasks SET status='done' WHERE id=?", (latest_task,))
+        if kind == "older-task":
+            body = (f"Item: `{ITEM}`\nContract digest: `{DIGEST}`\n"
+                    f"Proposal key: `{source_key}`\nApproved head: `{source_head}`")
+            key = f"github-approval:{source_key}"
+        else:
+            body = f"Single canonical continuation for {ITEM}, approved issue head {HEAD} and contract digest {DIGEST}."
+            key = f"github-approved:{ITEM}:{HEAD}:{DIGEST}:isolated-model-access:{'a' * 64}"
+        canonical = create_task(conn, title="canonical issue task", body=body,
+                                assignee="default", created_by="test", idempotency_key=key,
+                                completion_contract="local-only")
+        conn.execute("UPDATE tasks SET status=? WHERE id=?", ("todo" if kind == "older-task" else "running", canonical))
+        if kind != 'forged':
+            conn.execute("""INSERT INTO task_runs(task_id,status,started_at,ended_at,outcome,metadata)
+                VALUES(?,'done',1,2,'completed',?)""", (latest_task, json.dumps({
+                'duplicate_of': canonical, 'canonical_continuation': canonical,
+                'approved_head': HEAD, 'contract_digest': DIGEST, 'effects_performed': [],
+                'external_effects_performed': False,
+            })))
+        conn.commit()
+    finally:
+        conn.close()
+    if kind == "older-task":
+        with reconciler._connect() as db:
+            db.execute("""INSERT INTO github_approval_proposals(
+                proposal_key,item_key,head_sha,contract_digest_sha256,executor,state,clarify_id,
+                session_key,chat_id,authorized_user_id,destination_id,question,message_id,
+                callback_bound,response,approver,created_at,updated_at)
+                VALUES(?,?,?,?,?,'superseded',?,?,?,?,?,?,NULL,0,'Approve','telegram:7',?,?)""",
+                (source_key, ITEM, source_head, DIGEST, 'hermes', 'gha-old', 'github:old',
+                 '42', '7', 'telegram-bot:test', question.replace(HEAD, source_head),
+                 1_794_591_000., 1_794_591_000.))
+            decision = db.execute("""INSERT INTO github_approval_decisions(
+                proposal_key,response,approver,state,decided_at)
+                VALUES(?,'Approve','telegram:7','pending',?) RETURNING decision_id""",
+                (source_key, 1_794_591_001.)).fetchone()[0]
+            db.execute("""INSERT INTO github_approval_reconciliations(
+                decision_id,proposal_key,outcome,task_id,completed_at)
+                VALUES(?,?,'approved',?,?)""", (decision, source_key, canonical, 1_794_591_002.))
+    if kind == 'forged':
+        with pytest.raises(ValueError, match='duplicate receipt'):
+            broker.bind_issue_outcome(predecessor_proposal_key=predecessor_key,
+                canonical_task_id=canonical, kanban_path=tmp_path / 'kanban.db',
+                ancestry_checker=lambda *_: True)
+        return
+    if not auto:
+        broker.bind_issue_outcome(predecessor_proposal_key=predecessor_key,
+                                  canonical_task_id=canonical, kanban_path=tmp_path / "kanban.db",
+                                  ancestry_checker=lambda *_: True)
+    for head in ("7" * 40, "8" * 40):
+        successor = ApprovalProposal(ITEM, head, DIGEST)
+        if head == '7' * 40:
+            assert broker.try_inherit_successor(
+                successor, question=question.replace(HEAD, head), session_key=f'github:{head}',
+                chat_id='42', authorized_user_id='7', destination_id='telegram-bot:test',
+                thread_id=None, kanban_path=tmp_path / 'kanban.db',
+                ancestry_checker=lambda *_: True, issue_outcome=False) is None
+        outcome = broker.try_inherit_successor(
+            successor, question=question.replace(HEAD, head), session_key=f"github:{head}",
+            chat_id="42", authorized_user_id="7", destination_id="telegram-bot:test",
+            thread_id=None, kanban_path=tmp_path / "kanban.db", ancestry_checker=lambda *_: True,
+            issue_outcome=True)
+        assert outcome is not None and outcome.action == "inherited"
+        reconciler.live_reader = lambda _item, current=head: _live(head=current)
+        assert reconciler.reconcile()[0].task_id == canonical
+        assert reconciler.reconcile() == []
+        assert len(_task_rows(tmp_path / "kanban.db")) == 2
+    assert len(_ledger_rows(tmp_path / "approvals.jsonl")) == 3
+    for column, value in [('body', 'forged scope'), ('completion_contract', 'OTHER/REPO'),
+                          ('idempotency_key', 'forged')]:
+        conn = connect_kanban(tmp_path / 'kanban.db')
+        try:
+            before = conn.execute(f'SELECT {column} FROM tasks WHERE id=?', (canonical,)).fetchone()[0]
+            conn.execute(f'UPDATE tasks SET {column}=? WHERE id=?', (value, canonical))
+            conn.commit()
+            successor = ApprovalProposal(ITEM, '9' * 40, DIGEST)
+            assert broker.try_inherit_successor(
+                successor, question=question.replace(HEAD, successor.head_sha),
+                session_key='github:tamper', chat_id='42', authorized_user_id='7',
+                destination_id='telegram-bot:test', thread_id=None,
+                kanban_path=tmp_path / 'kanban.db', ancestry_checker=lambda *_: True,
+            ) is None
+            conn.execute(f'UPDATE tasks SET {column}=? WHERE id=?', (before, canonical))
+            conn.commit()
+        finally:
+            conn.close()
+
+
 def test_replay_after_ledger_append_without_receipt_creates_no_duplicate(tmp_path):
     reconciler = _reconciler(tmp_path, _live())
     reconciler.reconcile(stop_after="ledger")

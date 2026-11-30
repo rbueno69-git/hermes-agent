@@ -574,9 +574,28 @@ class ApprovalDecisionReconciler:
             inherited_task_id = row["inherited_task_id"]
             if inherited_task_id is not None:
                 inherited = conn.execute(
-                    "SELECT id,status,block_kind,idempotency_key,body FROM tasks WHERE id=?",
+                    "SELECT id,status,block_kind,idempotency_key,body,completion_contract FROM tasks WHERE id=?",
                     (str(inherited_task_id),),
                 ).fetchone()
+                from gateway.github_approval_broker import GitHubApprovalBroker
+                with GitHubApprovalBroker(self.broker_path, instance_id='reconciler')._connect() as broker_db:
+                    outcome_binding = (broker_db.execute(
+                        "SELECT * FROM github_approval_issue_outcomes WHERE item_key=?",
+                        (row['item_key'],),
+                    ).fetchone() if broker_db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='github_approval_issue_outcomes'"
+                    ).fetchone() else None)
+                if (outcome_binding is not None and inherited is not None
+                        and outcome_binding['canonical_task_id'] == str(inherited_task_id)
+                        and outcome_binding['predecessor_proposal_key'] == row['predecessor_proposal_key']
+                        and outcome_binding['contract_digest_sha256'] == row['contract_digest_sha256']
+                        and outcome_binding['executor'] == row['executor']
+                        and outcome_binding['authority_question'] == GitHubApprovalBroker._authority_question(row['question'])
+                        and inherited['idempotency_key'] == outcome_binding['canonical_idempotency_key']
+                        and hashlib.sha256(str(inherited['body']).encode()).hexdigest() == outcome_binding['canonical_body_sha256']
+                        and inherited['completion_contract'] == 'local-only'
+                        and inherited['status'] in {'ready', 'in_progress', 'running', 'todo', 'scheduled', 'blocked'}):
+                    return str(inherited['id'])
                 if inherited is not None and str(inherited["status"]) in {
                     "ready", "in_progress", "running", "todo", "scheduled", "blocked",
                 }:

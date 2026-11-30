@@ -1182,7 +1182,8 @@ class WebhookAdapter(BasePlatformAdapter):
                             destination_id=destination_id,
                             thread_id=str(thread_id) if thread_id is not None else None,
                             kanban_path=kanban_db_path(),
-                            ancestry_checker=_github_head_is_descendant)
+                            ancestry_checker=_github_head_is_descendant,
+                            issue_outcome=event_type == 'issues')
                         if inherited is not None:
                             await broker.retire_inherited_cards(inherited, adapter=target)
                     outcome = inherited or broker.admit(
