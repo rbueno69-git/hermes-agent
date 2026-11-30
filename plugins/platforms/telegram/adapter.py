@@ -3735,7 +3735,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         ``sendMessageDraft``; reusing ``draft_id`` animates the preview. The caller sends the final text."""
         return await _flood_window.send_draft(self, chat_id, draft_id, content, metadata)
 
-    async def _send_message_with_thread_fallback(self, **kwargs):
+    async def _send_message_with_thread_fallback(self, *, strict_thread: bool = False, **kwargs):
         """Send a control-style message (approval prompts, pickers, update prompts) that can carry a stale
         thread_id from a DM reply chain: on a missing topic, a private chat goes to the root without the anchor;
         a forum retries without message_thread_id. ``_send_chunk_with_retries`` has its own.
@@ -3747,7 +3747,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return await _await_with_thread_deadline(
                 self._bot.send_message(**kwargs), timeout=_TEXT_SEND_DEADLINE, label="telegram-send", dump_on_blocked_loop=False)
         except Exception as send_err:
-            if (message_thread_id is not None and self._is_bad_request_error(send_err) and self._is_thread_not_found_error(send_err)):
+            if (not strict_thread and message_thread_id is not None and self._is_bad_request_error(send_err) and self._is_thread_not_found_error(send_err)):
                 logger.warning(
                     "[%s] Thread %s not found for control message, retrying without message_thread_id", self.name, message_thread_id)
                 # Same prune as the text send path; an anchor into the dead topic must not steer the retry.
@@ -3769,7 +3769,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         kwargs["reply_to_message_id"] = reply_to_id
         kwargs.update(self._thread_kwargs_for_send(
             chat_id, thread_id, metadata, reply_to_message_id=reply_to_id, reply_to_mode=reply_to_mode))
-        return await self._send_message_with_thread_fallback(**kwargs)
+        return await self._send_message_with_thread_fallback(
+            strict_thread=bool((metadata or {}).get("kanban_gate")), **kwargs)
 
     async def _send_prompt(self, what: str, chat_id: str, metadata: Optional[dict[str, Any]], build, *,
                            parse_mode: Any = None, thread_id: Any = None, reply_to_mode: Any = None) -> SendResult:

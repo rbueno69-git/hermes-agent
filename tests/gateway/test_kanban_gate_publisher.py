@@ -1,5 +1,8 @@
 """Gateway delivery contract for typed Kanban gates."""
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
 from gateway import kanban_gate_publisher as publisher
@@ -7,6 +10,7 @@ from gateway.kanban_gate_publisher import publish_pending
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_connect import connect
 from hermes_cli.kanban_gate import Gate, GateStore
+from plugins.platforms.telegram.adapter import TelegramAdapter
 
 
 @pytest.fixture
@@ -18,7 +22,7 @@ def pending(tmp_path):
     store = GateStore(path, owner="gateway")
     g = Gate(task_id=task, question="Authorize workshop?", choices=("Approve", "Decline"),
              chat_id="42", user_id="7", destination_id="telegram-bot:9", executor="coder",
-             expires_at=9999999999, scope="workshop:publish", item_key="org/repo#21")
+             expires_at=9999999999, scope="workshop:publish")
     store.submit(g)
     return store, g
 
@@ -128,3 +132,16 @@ async def test_foreground_tick_without_subscription_publishes_and_recovers(pendi
     await publisher.publish_gate_tick(runner)
     assert len(restarted.sent) == 0
     assert restarted.recovered[0] == "kg-" + g.key()[:24]
+
+
+@pytest.mark.asyncio
+async def test_native_gate_never_falls_back_to_another_topic(monkeypatch):
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=RuntimeError("topic not found")))
+    adapter = object.__new__(TelegramAdapter)
+    adapter._bot = bot
+    monkeypatch.setattr(adapter, "_is_bad_request_error", lambda err: True)
+    monkeypatch.setattr(adapter, "_is_thread_not_found_error", lambda err: True)
+    with pytest.raises(RuntimeError, match="topic not found"):
+        await adapter._send_message_with_thread_fallback(
+            strict_thread=True, chat_id="42", message_thread_id=17, text="Approve?")
+    bot.send_message.assert_awaited_once()

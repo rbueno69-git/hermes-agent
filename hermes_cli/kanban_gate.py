@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
 import sqlite3
@@ -42,6 +43,8 @@ class Gate:
             self.executor, self.scope, self.board,
         )):
             raise ValueError("question, destination, executor and scope required")
+        if len(html.escape(self.question).encode("utf-16-le")) > 2048:
+            raise ValueError("question too long for an untruncated native decision card")
         if self.choices != ("Approve", "Decline"):
             raise ValueError("choices must be the typed Approve/Decline decision, in that order")
         for value, length in ((self.head_sha, 40), (self.digest, 64)):
@@ -128,14 +131,20 @@ class GateStore:
                 row = json.loads(line)
                 if not isinstance(row, dict):
                     raise ValueError("invalid issue approval ledger")
-                if (row.get("work_item"), row.get("head_sha"), row.get("contract_digest_sha256"),
-                    row.get("status")) == (gate.item_key, gate.head_sha, gate.digest, "approved_terminal"):
+                if ((row.get("work_item"), row.get("head_sha"), row.get("contract_digest_sha256")) ==
+                    (gate.item_key, gate.head_sha, gate.digest) and row.get("status") in
+                    {"approved_terminal", "approved_terminal_successor_contract"}):
                     approved = True
         if not approved:
             raise ValueError("issue authority not reconciled for live item")
-        return self.submit(gate, now=now)
+        return self._submit(gate, now=now)
 
     def submit(self, gate: Gate, *, now: float | None = None) -> str:
+        if gate.item_key is not None:
+            raise ValueError("GitHub-linked gate requires checked producer submission")
+        return self._submit(gate, now=now)
+
+    def _submit(self, gate: Gate, *, now: float | None = None) -> str:
         now = time.time() if now is None else now
         key = gate.key()
         if self.board_slug is not None and gate.board != self.board_slug:
@@ -228,7 +237,9 @@ class GateStore:
                 return str(row["continuation_task_id"]) if row["decided_index"] == choice else None
             if row["state"] != "active":
                 return None
-            if gate.expires_at <= now or kb.get_task(db, gate.task_id).status != "blocked":
+            task = kb.get_task(db, gate.task_id)
+            if (gate.expires_at <= now or task is None or task.status != "blocked" or
+                task.block_kind != "needs_input" or task.assignee != gate.executor):
                 db.execute("UPDATE kanban_gate_outbox SET state='expired',callback_bound=0,updated_at=? WHERE gate_key=?",
                            (now, key))
                 return None

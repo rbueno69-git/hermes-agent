@@ -20,10 +20,14 @@ def board(tmp_path):
 
 
 def gate(parent):
-    return Gate(task_id=parent, item_key="org/repo#21", head_sha="a" * 40,
+    return Gate(task_id=parent, head_sha="a" * 40,
                 digest="b" * 64, scope="workshop:publish", question="Publish workshop?",
                 choices=("Approve", "Decline"), chat_id="42", user_id="7",
                 destination_id="telegram-bot:9", executor="coder", expires_at=2000)
+
+
+def linked_gate(parent):
+    return Gate(**{**gate(parent).__dict__, "item_key": "org/repo#21"})
 
 
 def test_parent_todo_behind_blocked_child_and_typed_gate_survives_restart(board):
@@ -134,7 +138,7 @@ def test_unblocked_task_does_not_render_pending_card(board):
 def test_producer_checks_live_item_and_issue_ledger_without_inheriting_issue_authority(board, tmp_path):
     db, parent, _ = board
     store = GateStore(db, owner="producer")
-    g = gate(parent)
+    g = linked_gate(parent)
     ledger = tmp_path / "approvals.jsonl"
     ledger.write_text('{"work_item":"org/repo#21","status":"approved_terminal",'
                       '"head_sha":"' + "a" * 40 + '","contract_digest_sha256":"' + "b" * 64 + '"}\n')
@@ -150,3 +154,60 @@ def test_producer_checks_live_item_and_issue_ledger_without_inheriting_issue_aut
                       '"head_sha":"' + "a" * 40 + '","contract_digest_sha256":"' + "b" * 64 + '"}\n')
     assert store.submit_checked(g, live_item=live, issue_ledger=ledger, now=1000) == "pending"
     assert store.get(g.key())["state"] == "pending"
+
+
+def test_successor_ledger_authorizes_exact_live_material(board, tmp_path):
+    db, parent, _ = board
+    g = linked_gate(parent)
+    ledger = tmp_path / "approvals.jsonl"
+    ledger.write_text('{"work_item":"org/repo#21","status":"approved_terminal_successor_contract",'
+                      '"head_sha":"' + "a" * 40 + '","contract_digest_sha256":"' + "b" * 64 + '"}\n')
+    store = GateStore(db, owner="producer")
+    assert store.submit_checked(g, live_item={"item_key": g.item_key, "head_sha": g.head_sha,
+                                                   "digest": g.digest}, issue_ledger=ledger, now=1000) == "pending"
+
+
+def test_linked_gate_cannot_bypass_live_issue_reconciliation(board):
+    db, parent, _ = board
+    with pytest.raises(ValueError, match="checked"):
+        GateStore(db, owner="producer").submit(linked_gate(parent), now=1000)
+
+
+def test_callback_refuses_changed_block_kind_or_executor(board):
+    db, parent, _ = board
+    store = GateStore(db, owner="gateway")
+    g = Gate(**{**gate(parent).__dict__, "item_key": None, "head_sha": None, "digest": None})
+    store.submit(g, now=1000)
+    assert store.claim(g.key(), now=1001)
+    store.delivery(g.key(), success=True, now=1002, message_id="88", bound=True,
+                   destination_id=g.destination_id)
+    with connect(db) as conn:
+        conn.execute("UPDATE tasks SET block_kind='capability' WHERE id=?", (parent,))
+    assert store.resolve(g.key(), 0, user_id=g.user_id, chat_id=g.chat_id, message_id="88",
+                         destination_id=g.destination_id, now=1003) is None
+    with connect(db) as conn:
+        assert conn.execute("SELECT count(*) FROM tasks WHERE idempotency_key=?",
+                            ("kanban-gate:" + g.key(),)).fetchone()[0] == 0
+
+
+def test_callback_refuses_changed_executor(board):
+    db, parent, _ = board
+    store = GateStore(db, owner="gateway")
+    g = gate(parent)
+    store.submit(g, now=1000)
+    assert store.claim(g.key(), now=1001)
+    store.delivery(g.key(), success=True, now=1002, message_id="88", bound=True,
+                   destination_id=g.destination_id)
+    with connect(db) as conn:
+        conn.execute("UPDATE tasks SET assignee='other' WHERE id=?", (parent,))
+    assert store.resolve(g.key(), 0, user_id=g.user_id, chat_id=g.chat_id, message_id="88",
+                         destination_id=g.destination_id, now=1003) is None
+    row = store.get(g.key())
+    assert row is not None and row["state"] == "expired"
+
+
+def test_long_question_cannot_hide_approval_labels(board):
+    db, parent, _ = board
+    g = Gate(**{**gate(parent).__dict__, "question": "q" * 4096})
+    with pytest.raises(ValueError, match="question"):
+        GateStore(db, owner="producer").submit(g, now=1000)
