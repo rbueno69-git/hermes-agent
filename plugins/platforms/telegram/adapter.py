@@ -4606,12 +4606,41 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         else:
             broker.mark_card_retired(clarify_id)
 
-    async def _handle_clarify_callback(self, query, data: str, cb: dict[str, Any]) -> None:
+    async def _handle_kanban_gate_callback(self, query, cb: dict[str, Any],
+                                          clarify_id: str, choice_token: str) -> None:
+        from hermes_cli.config import load_config
+        config = await asyncio.to_thread(load_config)
+        if not config.get("kanban", {}).get("native_gates_enabled", False):
+            await answer_callback(query, "Kanban gate delivery is disabled")
+            return
+        if not await self._callback_authorized(query, cb, _unauthorized()):
+            return
+        try:
+            from gateway.kanban_gate_publisher import resolve_telegram_callback
+            choice = int(choice_token)
+            task_id = await asyncio.to_thread(
+                resolve_telegram_callback, clarify_id, choice,
+                user_id=str(getattr(query.from_user, "id", "")),
+                chat_id=str(cb.get("chat_id", "")),
+                thread_id=str(cb["thread_id"]) if cb.get("thread_id") is not None else None,
+                message_id=str(getattr(query.message, "message_id", "")),
+                destination_id=self.approval_destination_identity(clarify_id) or "")
+        except (TypeError, ValueError):
+            task_id = None
+        except Exception:
+            logger.exception("Kanban gate callback failed closed")
+            task_id = None
+        await answer_callback(query, f"Continuation {task_id}" if task_id else "Gate unavailable or denied")
+
+    async def _handle_clarify_callback(self, query, data: str, cb: dict[str, Any]) -> None:  # health: allow CC -- one namespace dispatch to separate durable Kanban authority; existing GitHub clarify path remains unchanged
         """``cl:<clarify_id>:<idx|other>`` — resolve a clarify prompt or flip to text capture."""
         parts = data.split(":", 2)
         if len(parts) != 3:
             return
         clarify_id, choice_token = parts[1], parts[2]
+        if clarify_id.startswith("kg-"):
+            await self._handle_kanban_gate_callback(query, cb, clarify_id, choice_token)
+            return
         # Durable approval cards survive process-local clarify state. Resolve them before the
         # ordinary callback path, while retaining current behavior for every non-broker clarify.
         if choice_token != "other":

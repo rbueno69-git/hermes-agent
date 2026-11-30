@@ -1834,7 +1834,7 @@ DEFAULT_CONFIG = {
         "auto_subscribe_on_create": True,
         # Poll and deliver Kanban subscriptions from this gateway. Disable on profiles that do
         # not own notification subscriptions to avoid an idle five-second board probe.
-        "notify_in_gateway": True,
+        "notify_in_gateway": True, "native_gates_enabled": False,
         # Run the dispatcher inside the gateway process (~300µs per idle tick). False only if you
         # run it as a separate unit or don't want the gateway spawning workers.
         "dispatch_in_gateway": True,

@@ -116,6 +116,9 @@ class GatewayKanbanWatchersMixin:
                     await _KanbanNotification(
                         self, d, platform_cls=_Platform, sub_fail_counts=sub_fail_counts,
                     ).deliver()
+                if kanban_cfg.get("native_gates_enabled", False):
+                    from gateway.kanban_gate_publisher import publish_gate_tick
+                    await publish_gate_tick(self)
             except Exception as exc:
                 logger.warning("kanban notifier tick failed: %s", exc)
             await self._sleep_between_ticks(interval)
