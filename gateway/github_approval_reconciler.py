@@ -25,6 +25,7 @@ class LiveContract:
     contract_digest_sha256: str
     accepted: bool
     title: str = ""
+    kind: str = "pull_request"
 
 
 _ITEM_RE = re.compile(r"(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(?P<number>[1-9][0-9]*)\Z")
@@ -66,7 +67,7 @@ class IntakeScriptLiveReader:
         return value
 
     @staticmethod
-    def _from_envelope(item_key: str, title: str, envelope: dict) -> LiveContract:
+    def _from_envelope(item_key: str, title: str, envelope: dict, *, kind: str = "pull_request") -> LiveContract:
         required = {
             "schema", "item_key", "head_sha", "contract_accepted", "digest",
             "scope", "limits", "risk", "binding_status",
@@ -86,7 +87,7 @@ class IntakeScriptLiveReader:
                 or not _SHA40_RE.fullmatch(head_sha) or not isinstance(digest, str)
                 or not _SHA64_RE.fullmatch(digest)):
             raise RuntimeError("pinned GitHub intake validator returned a mismatched tuple")
-        return LiveContract(item_key, "open", head_sha, digest, accepted, title)
+        return LiveContract(item_key, "open", head_sha, digest, accepted, title, kind)
 
     def _run_intake(self, payload: dict) -> dict:
         script = self.intake_script
@@ -159,7 +160,8 @@ class IntakeScriptLiveReader:
             envelope = self.intake_runner(payload)
         except ContractRejected:
             return LiveContract(item_key, "open", head_sha, "", False, title)
-        return self._from_envelope(item_key, title, envelope)
+        return self._from_envelope(item_key, title, envelope,
+                                   kind="pull_request" if "pull_request" in issue else "issue")
 
     def for_digest(self, item_key: str, expected_digest: str) -> LiveContract:
         """Revalidate the exact approved contract, including comment-hosted contracts."""
@@ -197,7 +199,7 @@ class IntakeScriptLiveReader:
             }
             try:
                 candidate = self._from_envelope(
-                    item_key, current.title, self.intake_runner(payload)
+                    item_key, current.title, self.intake_runner(payload), kind=current.kind
                 )
             except ContractRejected:
                 continue
@@ -233,7 +235,8 @@ class IntakeScriptLiveReader:
                         return current
                 if proposal["contract_digest_sha256"] == expected_digest:
                     return LiveContract(
-                        item_key, "open", current.head_sha, expected_digest, True, current.title)
+                        item_key, "open", current.head_sha, expected_digest, True, current.title,
+                        current.kind)
         return current
 
 
@@ -707,7 +710,7 @@ class ApprovalDecisionReconciler:
             return "terminal_item"
         if live.item_key != row["item_key"]:
             return "item_drift"
-        if live.head_sha != row["head_sha"]:
+        if live.head_sha != row["head_sha"] and live.kind != "issue":
             return "head_drift"
         if live.contract_digest_sha256 != row["contract_digest_sha256"]:
             return "contract_drift"
@@ -754,3 +757,72 @@ class ApprovalDecisionReconciler:
                 task_id = self._create_task(row, ledger_entry=ledger_entry)
                 results.append(self._finish(row, "approved", request_id=request_id, task_id=task_id))
         return results
+
+
+def project_callback_decision(broker_path: Path, decision_id: int,
+                              home: Path, kanban_path: Path) -> bool:
+    """Settle a callback before success acknowledgement; replay safely after a crash."""
+    projector = ApprovalDecisionReconciler(
+        broker_path=broker_path, ledger_path=home / "github-intake" / "approvals.jsonl",
+        kanban_path=kanban_path, live_reader=IntakeScriptLiveReader(), assignee="default",
+    )
+    projector.reconcile(limit=32)
+    with projector._connect() as receipt_db:
+        receipt = receipt_db.execute(
+            "SELECT outcome,approval_request_id,task_id FROM github_approval_reconciliations "
+            "WHERE decision_id=?", (decision_id,)).fetchone()
+    if (receipt is None or receipt['outcome'] != 'approved'
+            or not receipt['task_id'] or not receipt['approval_request_id']
+            or projector._ledger_entry(str(receipt['approval_request_id'])) is None):
+        return False
+    with sqlite3.connect(f"file:{kanban_path}?mode=ro", uri=True) as board:
+        return board.execute("SELECT 1 FROM tasks WHERE id=?",
+                             (receipt['task_id'],)).fetchone() is not None
+
+
+def approved_issue_scope(broker_path: Path, proposal, *, question: str,
+                         ledger_path: Path, kanban_path: Path) -> bool:
+    """Only a reconciled issue, complete ledger, and real task carry head-independent scope."""
+    from gateway.github_approval_broker import GitHubApprovalBroker
+
+    proposal.validate()
+    with sqlite3.connect(f"file:{broker_path}?mode=ro", uri=True) as db:
+        db.row_factory = sqlite3.Row
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='github_approval_reconciliations'"
+        ).fetchone() is None:
+            return False
+        rows = db.execute(
+            """SELECT p.proposal_key,p.question,r.task_id FROM github_approval_proposals p
+               JOIN github_approval_decisions d USING(proposal_key)
+               JOIN github_approval_reconciliations r USING(decision_id)
+               WHERE p.item_key=? AND p.contract_digest_sha256=? AND p.executor=?
+                 AND p.state='answered' AND p.response='Approve' AND d.response='Approve'
+                 AND r.outcome='approved' AND r.task_id IS NOT NULL
+                 AND COALESCE(p.origin_status,'') NOT IN ('closed','merged','superseded')""",
+            (proposal.item_key, proposal.contract_digest_sha256, proposal.executor),
+        ).fetchall()
+    candidates = {
+        str(row['proposal_key']): str(row['task_id']) for row in rows
+        if GitHubApprovalBroker._authority_question(str(row['question'])) == GitHubApprovalBroker._authority_question(question)
+    }
+    if not candidates or not ledger_path.exists():
+        return False
+    with ledger_path.open(encoding="utf-8-sig") as handle:
+        for line in handle:
+            entry = json.loads(line)
+            if (isinstance(entry, dict) and entry.get('proposal_key') in candidates
+                    and entry.get('work_item') == proposal.item_key
+                    and entry.get('contract_digest_sha256') == proposal.contract_digest_sha256
+                    and entry.get('decision') == 'Approve'
+                    and entry.get('status') in {
+                        'approved_terminal', 'approved_terminal_successor_contract'}):
+                with sqlite3.connect(f"file:{kanban_path}?mode=ro", uri=True) as board:
+                    task = board.execute(
+                        "SELECT status FROM tasks WHERE id=?", (candidates[entry['proposal_key']],)
+                    ).fetchone()
+                if task is None:
+                    raise RuntimeError("reconciled issue task is missing")
+                return True
+    return False

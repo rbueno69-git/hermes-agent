@@ -116,6 +116,23 @@ def test_approved_pending_decision_projects_one_ledger_row_and_one_local_task(tm
     assert DIGEST in tasks[0]["body"]
 
 
+def test_issue_contract_unchanged_after_default_branch_moves_keeps_approval(tmp_path):
+    live = LiveContract(ITEM, "open", "7" * 40, DIGEST, True,
+                        kind="issue")
+    reconciler = _reconciler(tmp_path, live)
+    result = reconciler.reconcile()
+    assert [entry.outcome for entry in result] == ["approved"]
+    assert len(_ledger_rows(tmp_path / "approvals.jsonl")) == 1
+    assert len(_task_rows(tmp_path / "kanban.db")) == 1
+
+
+def test_pull_request_head_drift_remains_stale(tmp_path):
+    reconciler = _reconciler(tmp_path, LiveContract(
+        ITEM, "open", "7" * 40, DIGEST, True, kind="pull_request"))
+    assert [entry.reason for entry in reconciler.reconcile()] == ["head_drift"]
+    assert _task_rows(tmp_path / "kanban.db") == []
+
+
 def test_inherited_successor_reuses_canonical_task_and_records_lineage(tmp_path):
     reconciler = _reconciler(tmp_path, _live())
     first = reconciler.reconcile()

@@ -727,6 +727,7 @@ class GitHubApprovalBroker:
             if persisted is None or tuple(persisted) != record:
                 raise ValueError('conflicting canonical outcome binding')
 
+    # health: allow CC, FUNC_LINES -- existing successor gate predates this branch and is unchanged
     def try_inherit_successor(
         self,
         proposal: ApprovalProposal,

@@ -10,6 +10,8 @@ import threading
 from pathlib import Path
 
 import pytest
+from gateway.github_approval_broker import ApprovalProposal, GitHubApprovalBroker
+from gateway.platforms.webhook import _github_approval_question
 
 
 SCRIPT = Path(__file__).parents[2] / "scripts" / "github_approval_maintenance.py"
@@ -176,6 +178,58 @@ def test_snapshot_only_contract_is_not_replayed_without_new_change(tmp_path, mon
 
     assert result["emitted"] == []
     assert result["candidates"] == []
+
+
+def test_approved_issue_same_digest_is_not_replayed_on_changed_head(tmp_path, monkeypatch):
+    module = _load()
+    item = "owner/repo#1"
+    old = ApprovalProposal(item, "a" * 40, "b" * 64)
+    scope = ["bounded"]
+    limits = {"contract": "NEVER_DELETE_PRODUCTION"}
+    authority = {"risk": "low", "scope": scope, "limits": limits}
+    broker = GitHubApprovalBroker(tmp_path / "broker.db", instance_id="fixture")
+    with broker._connect() as db:
+        db.execute("""INSERT INTO github_approval_proposals(
+            proposal_key,item_key,head_sha,contract_digest_sha256,executor,state,clarify_id,
+            session_key,chat_id,authorized_user_id,question,response,approver,created_at,updated_at)
+            VALUES(?,?,?,?,?,'answered','gha-old','old','42','7',?,'Approve','telegram:7',1,1)""",
+            (old.canonical_key(), item, old.head_sha, old.contract_digest_sha256,
+             old.executor, _github_approval_question(authority, old)))
+        db.execute("INSERT INTO github_approval_decisions(proposal_key,response,approver,state,decided_at) "
+                   "VALUES(?,'Approve','telegram:7','pending',1)", (old.canonical_key(),))
+        db.execute("""CREATE TABLE github_approval_reconciliations(
+            decision_id INTEGER PRIMARY KEY,proposal_key TEXT,outcome TEXT,reason TEXT,
+            approval_request_id TEXT,task_id TEXT,completed_at REAL)""")
+        db.execute("INSERT INTO github_approval_reconciliations VALUES(1,?,'approved',NULL,'request','task',1)",
+                   (old.canonical_key(),))
+    ledger = tmp_path / "approvals.jsonl"
+    ledger.write_text(json.dumps({"proposal_key": old.canonical_key(), "status": "approved_terminal",
+                                  "work_item": item, "contract_digest_sha256": old.contract_digest_sha256,
+                                  "decision": "Approve"}) + "\n")
+    module.BROKER, module.LEDGER = broker.path, ledger
+    module.CHANGES, module.CURSOR = tmp_path / "changes.jsonl", tmp_path / "cursor.json"
+    module.SNAPSHOT, module.LOCK = tmp_path / "snapshot.json", tmp_path / "lock"
+    module.CHANGES.write_text(json.dumps({"id": item}) + "\n")
+    module.CURSOR.write_text('{"changes_lines":0}')
+    module.SNAPSHOT.write_text('{"items":[]}')
+    monkeypatch.setattr(module, "project_pending_decisions", list)
+    monkeypatch.setattr(module, "live_payload", lambda key: {"action": "edited", "issue": {"state": "open"}})
+    new_digest = [old.contract_digest_sha256]
+    risk = ["low"]
+    monkeypatch.setattr(module, "validated_envelope", lambda _payload: {
+        "contract_accepted": True, "head_sha": "c" * 40, "digest": new_digest[0],
+        "risk": risk[0], "scope": scope, "limits": limits})
+    posted = []
+    monkeypatch.setattr(module, "post_signed_local", lambda payload: posted.append(payload))
+    assert module.run_once(dry_run=False)["emitted"] == []
+    module.CURSOR.write_text('{"changes_lines":0}')
+    new_digest[0] = "d" * 64
+    assert module.run_once(dry_run=False)["emitted"] == [item]
+    assert len(posted) == 1
+    module.CURSOR.write_text('{"changes_lines":0}')
+    new_digest[0] = old.contract_digest_sha256
+    risk[0] = "high"
+    assert module.run_once(dry_run=False)["emitted"] == [item]
 
 
 def test_bind_internal_continuation_cli_persists_exact_explicit_lane(tmp_path, monkeypatch, capsys):

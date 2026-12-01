@@ -11,6 +11,9 @@ from gateway.github_approval_broker import (
     GitHubApprovalBroker,
 )
 from gateway.platforms.base import SendResult
+from gateway.github_approval_reconciler import ApprovalDecisionReconciler, LiveContract, approved_issue_scope
+from gateway.platforms.webhook import _github_approval_question
+from hermes_cli.kanban_db_connect import connect as connect_kanban
 
 
 class TelegramStub:
@@ -318,6 +321,77 @@ async def test_approved_descendant_same_contract_inherits_without_new_card(tmp_p
             (new.canonical_key(),)).fetchone()
     assert lineage == (old.canonical_key(), "t_same")
     assert decision == ("pending",)
+
+
+@pytest.mark.asyncio
+async def test_projected_approval_descendant_reuses_one_task_on_webhook_replay(tmp_path):
+    broker = GitHubApprovalBroker(tmp_path / "broker.db", instance_id="producer")
+    adapter = TelegramStub()
+    old, new = proposal(head="a" * 40), proposal(head="c" * 40)
+    payload = {"risk": "low", "scope": ["bounded"], "limits": {"contract": "NEVER_DELETE_PRODUCTION"}}
+    sent = await broker.request(
+        old, adapter=adapter, chat_id="42", question=_github_approval_question(payload, old),
+        session_key="webhook:first", authorized_user_id="7")
+    assert sent.clarify_id is not None and sent.message_id is not None
+    assert broker.resolve_callback(sent.clarify_id, 0, approver="telegram:7", user_id="7",
+                                   chat_id="42", thread_id=None, message_id=sent.message_id,
+                                   destination_id=adapter.destination_id)
+    kanban = tmp_path / "kanban.db"
+    connect_kanban(kanban).close()
+    current_head = [old.head_sha]
+    reconciler = ApprovalDecisionReconciler(
+        broker_path=broker.path, ledger_path=tmp_path / "ledger.jsonl", kanban_path=kanban,
+        live_reader=lambda _key: LiveContract(old.item_key, "open", current_head[0],
+                                               old.contract_digest_sha256, True), assignee="default")
+    projected = reconciler.reconcile()
+    assert len(projected) == 1 and projected[0].outcome == "approved"
+    question = _github_approval_question(payload, new)
+    result = broker.try_inherit_successor(
+        new, question=question, session_key="webhook:second", chat_id="42",
+        authorized_user_id="7", destination_id=adapter.destination_id, thread_id=None,
+        kanban_path=kanban, ancestry_checker=lambda *_: True)
+    assert result is not None and result.action == "inherited"
+    assert broker.admit(new, adapter=adapter, chat_id="42", question=question,
+                        session_key="webhook:second", authorized_user_id="7").action == "answered"
+    current_head[0] = new.head_sha
+    reconciler.reconcile()
+    assert reconciler.reconcile() == []
+    with connect_kanban(kanban) as db:
+        assert db.execute("SELECT count(*) FROM tasks").fetchone()[0] == 1
+    assert len((tmp_path / "ledger.jsonl").read_text().splitlines()) == 2
+    assert len(adapter.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_issue_completed_approval_suppresses_head_only_card_but_not_new_limits(tmp_path):
+    broker = GitHubApprovalBroker(tmp_path / "broker.db", instance_id="producer")
+    adapter = TelegramStub()
+    old, new = proposal(head="a" * 40), proposal(head="c" * 40)
+    payload = {"risk": "low", "scope": ["bounded"], "limits": {"contract": "NEVER_DELETE_PRODUCTION"}}
+    sent = await broker.request(old, adapter=adapter, chat_id="42",
+                                question=_github_approval_question(payload, old),
+                                session_key="webhook:first", authorized_user_id="7")
+    assert sent.clarify_id and sent.message_id
+    broker.resolve_callback(sent.clarify_id, 0, approver="telegram:7", user_id="7",
+                            chat_id="42", thread_id=None, message_id=sent.message_id,
+                            destination_id=adapter.destination_id)
+    kanban = tmp_path / "kanban.db"
+    connect_kanban(kanban).close()
+    reconciler = ApprovalDecisionReconciler(
+        broker_path=broker.path, ledger_path=tmp_path / "ledger.jsonl", kanban_path=kanban,
+        live_reader=lambda _key: LiveContract(old.item_key, "open", old.head_sha,
+                                               old.contract_digest_sha256, True), assignee="default")
+    task = reconciler.reconcile()[0].task_id
+    with connect_kanban(kanban) as db:
+        db.execute("UPDATE tasks SET status='done' WHERE id=?", (task,))
+    assert approved_issue_scope(broker.path, new, question=_github_approval_question(payload, new),
+                                ledger_path=tmp_path / "ledger.jsonl", kanban_path=kanban)
+    changed = {**payload, "limits": {"contract": "MAY_DELETE_PRODUCTION"}}
+    assert not approved_issue_scope(broker.path, new, question=_github_approval_question(changed, new),
+                                    ledger_path=tmp_path / "ledger.jsonl", kanban_path=kanban)
+    assert not approved_issue_scope(broker.path, proposal(digest="d" * 64),
+                                    question=_github_approval_question(payload, new),
+                                    ledger_path=tmp_path / "ledger.jsonl", kanban_path=kanban)
 
 
 @pytest.mark.asyncio

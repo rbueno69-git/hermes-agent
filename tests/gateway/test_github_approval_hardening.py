@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -496,6 +497,11 @@ async def test_dynamic_subscription_v2_endpoint_durably_acks_without_waiting_for
         "binding_status": "pending",
     }
     target = BoundTelegram()
+    from gateway import github_approval_reconciler as reconciler
+    from gateway.github_approval_reconciler import LiveContract
+    monkeypatch.setattr(reconciler, "IntakeScriptLiveReader", lambda **_kwargs: lambda _key:
+        LiveContract(transformed["item_key"], "open", transformed["head_sha"],
+                     transformed["digest"], True, kind="issue"))
     gate = asyncio.Event()
 
     async def blocked_send(**kwargs):
@@ -562,19 +568,83 @@ async def test_v2_approval_card_binds_bounded_contract_details(tmp_path, monkeyp
         },
         payload, "issues", "route", None, "delivery-v2")
 
-    assert response.status == 202
-    recorded = broker.observe(proposal())
-    question = recorded["question"]
-    assert question.startswith(
-        "Approve GitHub execution?\n"
-        "Item: owner/repo#7\n"
-        f"Head: {'a' * 40}\n"
-        f"Digest: {'b' * 64}\n"
-        "Risk: high ")
-    assert "\nScope: [\"tests\",\"deploy\",\"" in question
-    assert "\nLimits: {\"files\":3,\"note\":\"" in question
-    assert "\x00" not in question
-    assert len(question) <= 2600
+    assert response.status == 400
+    assert broker.observe(proposal()) is None
+    assert target.sent == []
+
+
+@pytest.mark.asyncio
+async def test_stale_pending_event_for_closed_live_issue_does_not_create_card(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "gateway.platforms.webhook.web",
+        SimpleNamespace(json_response=lambda body, status=200: SimpleNamespace(status=status, body=body)))
+    from gateway import github_approval_reconciler as reconciler
+    from gateway.github_approval_reconciler import LiveContract
+    monkeypatch.setattr(reconciler, "IntakeScriptLiveReader", lambda **_kwargs: lambda _key:
+        LiveContract("owner/repo#7", "closed", "", "", False, kind="issue"))
+    adapter = object.__new__(WebhookAdapter)
+    adapter.gateway_runner = MagicMock()
+    target = BoundTelegram()
+    adapter.gateway_runner._authorization_adapter.return_value = target
+    broker = GitHubApprovalBroker(tmp_path / "approval.db", instance_id="producer")
+    monkeypatch.setattr("gateway.github_approval_broker.default_broker", lambda **_kwargs: broker)
+    payload = {
+        "schema": "hermes.github-intake.v2", "item_key": "owner/repo#7", "head_sha": "a" * 40,
+        "contract_accepted": True, "digest": "b" * 64, "scope": ["bounded"],
+        "limits": {"contract": "NEVER_DELETE_PRODUCTION"}, "risk": "low", "binding_status": "pending",
+    }
+    result = await adapter._handle_github_approval_contract(
+        {"deliver_extra": {"chat_id": "42"},
+         "github_approval": {"schema": "hermes.github-intake.v2", "authorized_user_id": "7"}},
+        payload, "issues", "route", None, "delivery")
+    assert result.status == 202 and result.body["status"] == "approval_retired"
+    assert broker.observe(ApprovalProposal("owner/repo#7", "a" * 40, "b" * 64)) is None
+    assert target.sent == []
+
+
+@pytest.mark.asyncio
+async def test_webhook_projects_pending_issue_decision_before_changed_head_card(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "gateway.platforms.webhook.web",
+        SimpleNamespace(json_response=lambda body, status=200: SimpleNamespace(status=status, body=body)))
+    from gateway import github_approval_reconciler as reconciler
+    from gateway.github_approval_reconciler import LiveContract
+    from gateway.platforms.webhook import _github_approval_question
+    from hermes_cli.kanban_db import kanban_db_path
+    old = ApprovalProposal("owner/repo#7", "a" * 40, "b" * 64)
+    new = ApprovalProposal("owner/repo#7", "c" * 40, "b" * 64)
+    payload = {
+        "schema": "hermes.github-intake.v2", "item_key": new.item_key, "head_sha": new.head_sha,
+        "contract_accepted": True, "digest": new.contract_digest_sha256, "scope": ["bounded"],
+        "limits": {"contract": "NEVER_DELETE_PRODUCTION"}, "risk": "low", "binding_status": "pending",
+    }
+    monkeypatch.setattr(reconciler, "IntakeScriptLiveReader", lambda **_kwargs: lambda _key:
+        LiveContract(new.item_key, "open", new.head_sha, new.contract_digest_sha256,
+                     True, kind="issue"))
+    target = BoundTelegram()
+    broker = GitHubApprovalBroker(tmp_path / "state" / "github-approval-broker.db", instance_id="producer")
+    sent = await broker.request(old, adapter=target, chat_id="42",
+                                question=_github_approval_question(payload, old),
+                                session_key="webhook:first", authorized_user_id="7")
+    assert sent.clarify_id and sent.message_id
+    assert broker.resolve_callback(sent.clarify_id, 0, approver="telegram:7", user_id="7",
+                                   chat_id="42", thread_id=None, message_id=sent.message_id,
+                                   destination_id=target.approval_destination_identity())
+    monkeypatch.setattr("gateway.github_approval_broker.default_broker", lambda **_kwargs: broker)
+    adapter = object.__new__(WebhookAdapter)
+    adapter.gateway_runner = MagicMock()
+    adapter.gateway_runner._authorization_adapter.return_value = target
+    result = await adapter._handle_github_approval_contract(
+        {"deliver_extra": {"chat_id": "42"},
+         "github_approval": {"schema": "hermes.github-intake.v2", "authorized_user_id": "7"}},
+        payload, "issues", "route", None, "delivery")
+    assert result.status == 202 and result.body["status"] == "already_approved"
+    with sqlite3.connect(kanban_db_path()) as db:
+        assert db.execute("SELECT count(*) FROM tasks").fetchone()[0] == 1
+    assert broker.observe(new) is None
+    assert len(target.sent) == 1
 
 
 @pytest.mark.asyncio

@@ -4635,7 +4635,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             task_id = None
         await answer_callback(query, f"Continuation {task_id}" if task_id else "Gate unavailable or denied")
 
-    async def _handle_clarify_callback(self, query, data: str, cb: dict[str, Any]) -> None:  # health: allow CC -- one namespace dispatch to separate durable Kanban authority; existing GitHub clarify path remains unchanged
+    # health: allow CC -- one namespace dispatch and synchronous durable projection before native acknowledgement
+    async def _handle_clarify_callback(self, query, data: str, cb: dict[str, Any]) -> None:
         """``cl:<clarify_id>:<idx|other>`` — resolve a clarify prompt or flip to text capture."""
         parts = data.split(":", 2)
         if len(parts) != 3:
@@ -4709,7 +4710,23 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 if decision is None:
                     await self._notify_clarify_expired(query, approver_id)
                     return
-                # Wake a still-live foreground waiter; durable execution is deliberately separate.
+                # The callback decision is durable, but success must mean its approved
+                # execution task and canonical ledger are also durable this turn.
+                if durable_choice == "Approve":
+                    try:
+                        from gateway.github_approval_reconciler import project_callback_decision
+                        from hermes_cli.kanban_db import kanban_db_path
+                        from hermes_constants import get_process_hermes_home
+                        projected = await asyncio.to_thread(
+                            project_callback_decision, broker.path, decision.decision_id,
+                            get_process_hermes_home(), kanban_db_path())
+                    except Exception:
+                        logger.exception("GitHub approval projection pending retry")
+                        projected = False
+                    if not projected:
+                        await query.answer(text="Approval recorded; execution pending verification. Retry shortly.",
+                                           show_alert=True)
+                        return
                 with contextlib.suppress(Exception):
                     from tools.clarify_gateway import resolve_gateway_clarify
                     resolve_gateway_clarify(clarify_id, durable_choice)

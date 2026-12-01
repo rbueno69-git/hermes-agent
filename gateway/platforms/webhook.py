@@ -100,22 +100,29 @@ def _explicit_merge_review_requested(body: Any) -> bool:
 
 
 def _github_approval_question(payload: dict, proposal: Any) -> str:
-    """Render the immutable contract identity and bounded operator context."""
-    def bounded(value: Any, limit: int, *, structured: bool = False) -> str:
+    """Render complete authority or refuse to issue a truncated Telegram card."""
+    import html
+    from gateway.platforms.base import utf16_len
+
+    def clean(value: Any, *, structured: bool = False) -> str:
         text = (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 if structured else str(value))
-        text = "".join(" " if ord(char) < 32 or ord(char) == 127 else char for char in text)
-        return text[:limit]
+        return "".join(" " if ord(char) < 32 or ord(char) == 127 else char for char in text)
 
-    return (
+    question = (
         "Approve GitHub execution?\n"
         f"Item: {proposal.item_key}\n"
         f"Head: {proposal.head_sha}\n"
         f"Digest: {proposal.contract_digest_sha256}\n"
-        f"Risk: {bounded(payload['risk'], 256)}\n"
-        f"Scope: {bounded(payload['scope'], 1024, structured=True)}\n"
-        f"Limits: {bounded(payload['limits'], 1024, structured=True)}"
+        f"Risk: {clean(payload['risk'])}\n"
+        f"Scope: {clean(payload['scope'], structured=True)}\n"
+        f"Limits: {clean(payload['limits'], structured=True)}"
     )
+    # Telegram's native approval prompt reserves 512 UTF-16 units for its resolution.
+    # Do not let the adapter's generic clipping silently discard a negative limit.
+    if utf16_len(html.escape(question)) > 4096 - 512 - 3:
+        raise ValueError("approval authority too long for one Telegram card")
+    return question
 
 
 def _github_head_is_descendant(item_key: str, predecessor: str, successor: str) -> bool:
@@ -1168,14 +1175,67 @@ class WebhookAdapter(BasePlatformAdapter):
                     if not target_chat_id:
                         return _json_error("Telegram approval chat is not configured", 503)
                     question = _github_approval_question(payload, proposal)
+                    from gateway.github_approval_reconciler import IntakeScriptLiveReader, LiveContract
+                    reader = IntakeScriptLiveReader()
+                    digest_reader = getattr(reader, "for_digest", None)
+                    try:
+                        if callable(digest_reader):
+                            live = await asyncio.to_thread(
+                                digest_reader, proposal.item_key, proposal.contract_digest_sha256)
+                        else:
+                            live = await asyncio.to_thread(reader, proposal.item_key)
+                    except Exception:
+                        logger.exception("[webhook] GitHub live approval verification unavailable")
+                        return _json_error("GitHub live approval verification unavailable", 503)
+                    if not isinstance(live, LiveContract) or live.item_key != proposal.item_key:
+                        return _json_error("GitHub live approval identity unavailable", 503)
+                    if live.state != "open":
+                        retired = await broker.retire_item(
+                            proposal.item_key, status="closed", adapter=target)
+                        return web.json_response(
+                            {"status": "approval_retired", "action": "closed",
+                             "retired": retired, "delivery_id": delivery_id}, status=202)
+                    if (not live.accepted or live.contract_digest_sha256 != proposal.contract_digest_sha256
+                            or (live.kind != "issue" and live.head_sha != proposal.head_sha)):
+                        return _json_error("GitHub approval contract changed; retry live intake", 503)
+                    from hermes_constants import get_process_hermes_home
+                    from hermes_cli.kanban_db import kanban_db_path
+                    from gateway.github_approval_reconciler import ApprovalDecisionReconciler
+                    home = get_process_hermes_home()
+                    with broker._connect() as db:
+                        pending = db.execute(
+                            "SELECT 1 FROM github_approval_proposals p "
+                            "JOIN github_approval_decisions d USING(proposal_key) "
+                            "WHERE p.item_key=? AND p.state='answered' AND d.state='pending' "
+                            "AND p.response='Approve' LIMIT 1", (proposal.item_key,)
+                        ).fetchone()
+                    if pending is not None:
+                        try:
+                            projector = ApprovalDecisionReconciler(
+                                broker_path=broker.path,
+                                ledger_path=home / "github-intake" / "approvals.jsonl",
+                                kanban_path=kanban_db_path(), live_reader=reader,
+                                assignee="default",
+                            )
+                            await asyncio.to_thread(projector.reconcile, limit=32)
+                        except Exception:
+                            logger.exception("[webhook] Prior GitHub approval projection unavailable")
+                            return _json_error("Prior approval projection unavailable", 503)
+                    from gateway.github_approval_reconciler import approved_issue_scope
+                    if (event_type == "issues" and live.kind == "issue"
+                            and approved_issue_scope(
+                                broker.path, proposal, question=question,
+                                ledger_path=home / "github-intake" / "approvals.jsonl",
+                                kanban_path=kanban_db_path())):
+                        return web.json_response(
+                            {"status": "already_approved", "action": "covered",
+                             "proposal_key": proposal.canonical_key(), "delivery_id": delivery_id}, status=202)
                     session_key = f"github-approval:{profile or 'default'}:{route_name}:{delivery_id}"
                     thread_id = extra.get("message_thread_id") or extra.get("thread_id")
                     destination_id = broker._destination_identity(
                         target, f"gha-{proposal.canonical_key()[:24]}")
                     inherited = None
                     if destination_id is not None:
-                        from hermes_cli.kanban_db import kanban_db_path
-
                         inherited = broker.try_inherit_successor(
                             proposal, question=question, session_key=session_key,
                             chat_id=str(target_chat_id), authorized_user_id=authorized_user_id,

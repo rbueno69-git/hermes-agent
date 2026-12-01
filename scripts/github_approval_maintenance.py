@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import hmac
 import json
@@ -17,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from typing import Iterable
 
-from gateway.github_approval_broker import GitHubApprovalBroker
+from gateway.github_approval_broker import ApprovalProposal, GitHubApprovalBroker
 from gateway.github_approval_reconciler import (
     ApprovalDecisionReconciler,
     IntakeScriptLiveReader,
@@ -118,11 +117,48 @@ def has_current_tuple(item_key: str, envelope: dict) -> bool:
     return row is not None
 
 
+def has_approved_issue_contract(item_key: str, envelope: dict) -> bool:
+    """An issue's synthetic default-branch head is not a new bounded effect."""
+    if not BROKER.exists() or not LEDGER.exists():
+        return False
+    from gateway.platforms.webhook import _github_approval_question
+
+    proposal = ApprovalProposal(item_key, envelope["head_sha"], envelope["digest"])
+    question = GitHubApprovalBroker._authority_question(
+        _github_approval_question(envelope, proposal))
+    with sqlite3.connect(f"file:{BROKER}?mode=ro", uri=True) as db:
+        db.row_factory = sqlite3.Row
+        approvals = db.execute(
+            """SELECT p.proposal_key,p.question FROM github_approval_proposals p
+               JOIN github_approval_decisions d USING(proposal_key)
+               JOIN github_approval_reconciliations r USING(decision_id)
+               WHERE p.item_key=? AND p.contract_digest_sha256=? AND p.executor='hermes'
+                 AND p.response='Approve' AND d.response='Approve' AND r.outcome='approved'
+                 AND COALESCE(p.origin_status,'') NOT IN ('closed','merged','superseded')""",
+            (item_key, proposal.contract_digest_sha256),
+        ).fetchall()
+    keys = {str(row["proposal_key"]) for row in approvals
+            if GitHubApprovalBroker._authority_question(str(row["question"])) == question}
+    if not keys:
+        return False
+    with LEDGER.open(encoding="utf-8-sig") as handle:
+        for line in handle:
+            record = json.loads(line)
+            if (isinstance(record, dict) and record.get("proposal_key") in keys
+                    and record.get("work_item") == item_key
+                    and record.get("contract_digest_sha256") == proposal.contract_digest_sha256
+                    and record.get("decision") == "Approve"
+                    and record.get("status") in {
+                        "approved_terminal", "approved_terminal_successor_contract"}):
+                return True
+    return False
+
+
 def snapshot_candidates(path: Path | None = None) -> set[str]:
     path = SNAPSHOT if path is None else path
     if not path.exists():
         return set()
-    value = json.loads(path.read_text(encoding="utf-8"))
+    value = json.loads(path.read_text(encoding="utf-8-sig"))
     items = value.get("items") if isinstance(value, dict) else None
     if not isinstance(items, list):
         raise RuntimeError("invalid GitHub intake snapshot")
@@ -146,7 +182,7 @@ def _line_count(path: Path) -> int:
 def _read_cursor() -> int:
     if not CURSOR.exists():
         return max(0, _line_count(CHANGES) - 200)
-    value = json.loads(CURSOR.read_text(encoding="utf-8"))
+    value = json.loads(CURSOR.read_text(encoding="utf-8-sig"))
     count = value.get("changes_lines") if isinstance(value, dict) else None
     if type(count) is not int or count < 0:
         raise RuntimeError("invalid GitHub approval maintenance cursor")
@@ -254,9 +290,7 @@ def _candidate_items() -> tuple[set[str], int, int]:
 
 
 def run_once(*, dry_run: bool) -> dict:
-    LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with LOCK.open("a+b") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    with _exclusive_lock(LOCK):
         projected = [] if dry_run else project_pending_decisions()
         candidates, start, total = _candidate_items()
         actionable = actionable_items()
@@ -278,6 +312,10 @@ def run_once(*, dry_run: bool) -> dict:
                 if envelope.get("contract_accepted") is not True:
                     continue
                 if has_current_tuple(item_key, envelope):
+                    continue
+                if (isinstance(payload.get("issue"), dict)
+                        and not isinstance(payload.get("pull_request"), dict)
+                        and has_approved_issue_contract(item_key, envelope)):
                     continue
             if not dry_run:
                 post_signed_local(payload)
