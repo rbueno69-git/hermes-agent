@@ -434,11 +434,17 @@ def test_block_happy_path(worker_env):
         conn.close()
 
 
-def test_schedule_parks_current_worker_with_reason(worker_env):
+def test_schedule_parks_stopped_worker_with_reason(worker_env):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_db_dispatch import _set_worker_pid
     from tools import kanban_tools
     from tools.registry import registry
+
+    with kbc.connect() as conn:
+        claim = kb.get_task(conn, worker_env)
+        assert claim is not None
+        _set_worker_pid(conn, worker_env, 999999, claim_lock=claim.claim_lock)
 
     reason = "SCHEDULED_UNTIL=2026-09-13T00:00:00Z waiting for reconnect"
     entry = registry.get_entry("kanban_schedule")
@@ -457,6 +463,26 @@ def test_schedule_parks_current_worker_with_reason(worker_env):
             event.kind == "scheduled" and event.payload == {"reason": reason}
             for event in kb.list_events(conn, worker_env)
         )
+
+
+def test_schedule_refuses_live_worker_without_detaching_claim(worker_env):
+    import os
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_db_dispatch import _set_worker_pid
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        claim = kb.get_task(conn, worker_env)
+        assert claim is not None
+        _set_worker_pid(conn, worker_env, os.getpid(), claim_lock=claim.claim_lock)
+    result = json.loads(kt._handle_schedule({"reason": "wait until tomorrow"}))
+    assert "live or unverified running worker" in result["error"]
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, worker_env)
+        assert task is not None
+        assert task.status == "running"
+        assert task.claim_lock == claim.claim_lock
 
 
 def test_schedule_rejects_invalid_reason_and_unowned_contexts(monkeypatch, worker_env):

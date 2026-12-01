@@ -206,6 +206,78 @@ def test_schedule_task_parks_time_delay_without_dispatching(kanban_home):
         assert any(e.kind == "scheduled" and e.payload == {"reason": "run next week"} for e in events)
 
 
+@pytest.mark.platforms("posix")
+def test_schedule_refuses_live_worker_even_with_expired_claim(kanban_home):
+    # A real process remains capable of writing even when its DB lease expires.
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        with kbc.connect() as conn:
+            tid = kb.create_task(conn, title="live writer", assignee="ops")
+            claim = kb.claim_task(conn, tid)
+            assert claim is not None
+            kbd._set_worker_pid(conn, tid, proc.pid, claim_lock=claim.claim_lock)
+            conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
+            assert not kb.schedule_task(conn, tid, reason="SCHEDULED_UNTIL=2020-01-01T00:00:00Z")
+            assert kb.get_task(conn, tid).status == "running"
+            assert kb.recompute_ready(conn, now=2_000_000_000) == 0
+            assert kb.get_task(conn, tid).status == "running"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+@pytest.mark.platforms("posix")
+def test_schedule_reclaims_only_dead_worker_and_is_idempotent(kanban_home):
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait(timeout=5)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="dead writer", assignee="ops")
+        claim = kb.claim_task(conn, tid)
+        assert claim is not None
+        kbd._set_worker_pid(conn, tid, proc.pid, claim_lock=claim.claim_lock)
+        run_id = kb.get_task(conn, tid).current_run_id
+        assert kb.schedule_task(conn, tid, expected_run_id=run_id, reason="checkpoint")
+        assert not kb.schedule_task(conn, tid, expected_run_id=run_id, reason="checkpoint")
+        assert kb.get_task(conn, tid).status == "scheduled"
+        assert len([e for e in kb.list_events(conn, tid) if e.kind == "scheduled"]) == 1
+
+
+def test_schedule_refuses_running_without_verified_dead_worker(kanban_home):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="spawn in progress", assignee="ops")
+        claim = kb.claim_task(conn, tid)
+        assert claim is not None
+        assert not kb.schedule_task(conn, tid, expected_run_id=claim.current_run_id)
+        conn.execute("UPDATE tasks SET claim_lock = 'another-host:123', worker_pid = 999999 "
+                     "WHERE id = ?", (tid,))
+        assert not kb.schedule_task(conn, tid, expected_run_id=claim.current_run_id)
+        task = kb.get_task(conn, tid)
+        assert task is not None and task.status == "running"
+
+
+def test_scheduled_child_waits_for_blocked_untyped_parent(kanban_home):
+    due = 1_800_000_000
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="decision pending", assignee="ops")
+        assert kb.block_task(conn, parent, reason="await human")
+        child = kb.create_task(conn, title="coordinator", assignee="ops", parents=[parent])
+        assert kb.schedule_task(conn, child, reason=f"SCHEDULED_UNTIL={datetime.fromtimestamp(due, UTC).isoformat()}")
+        assert kb.recompute_ready(conn, now=due) == 0
+        assert kb.get_task(conn, child).status == "todo"
+        assert kb.get_task(conn, parent).status == "blocked"
+        assert kb.claim_task(conn, child) is None
+
+
+def test_schedule_loses_worker_completion_race(kanban_home):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="race", assignee="ops")
+        claim = kb.claim_task(conn, tid)
+        assert claim is not None
+        assert kb.complete_task(conn, tid, summary="delivered", expected_run_id=claim.current_run_id)
+        assert not kb.schedule_task(conn, tid, expected_run_id=claim.current_run_id, reason="late")
+        assert kb.get_task(conn, tid).status == "done"
+
+
 def test_recompute_ready_wakes_only_due_typed_scheduled_marker(kanban_home):
     due = 1_800_000_000
     due_iso = datetime.fromtimestamp(due, UTC).isoformat()

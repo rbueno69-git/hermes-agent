@@ -70,6 +70,42 @@ def _patch_list_profiles(names: list[str]):
     ]
 
 
+def test_auto_decompose_respects_task_opt_out_but_normal_triage_remains(kanban_home):
+    with kbc.connect() as conn:
+        opted = kb.create_task(conn, title="manual only", body="no_auto_decompose: true", triage=True)
+        normal = kb.create_task(conn, title="normal", body="an ordinary request", triage=True)
+        negative = kb.create_task(conn, title="auto allowed", body="no_auto_decompose: false", triage=True)
+
+    assert set(decomp.list_triage_ids(auto_only=True)) == {normal, negative}
+    assert set(decomp.list_triage_ids()) == {opted, normal, negative}
+    with patch.object(decomp, "_call_aux", side_effect=AssertionError("opted-out task called aux")):
+        outcome = decomp.decompose_task(opted, author="auto-decomposer")
+    assert not outcome.ok
+    with kbc.connect() as conn:
+        opted_task = kb.get_task(conn, opted)
+        assert opted_task is not None and opted_task.status == "triage"
+
+
+def test_gateway_ticks_skip_opt_out_across_dispatcher_restart(kanban_home, monkeypatch):
+    from gateway.kanban_watchers_dispatcher import _KanbanDispatcher
+
+    with kbc.connect() as conn:
+        opted = kb.create_task(conn, title="manual only", body="no_auto_decompose", triage=True)
+        normal = kb.create_task(conn, title="normal", body="do work", triage=True)
+    observed = []
+    monkeypatch.setattr(_KanbanDispatcher, "_board_slugs", lambda self: ["default"])
+    monkeypatch.setattr(_KanbanDispatcher, "_decompose_one", staticmethod(
+        lambda mod, board, tid: observed.append(tid) or 1
+    ))
+    for _ in range(2):
+        dispatcher = _KanbanDispatcher(kb, None)
+        assert dispatcher.auto_decompose_tick(10) == 1
+    assert observed == [normal, normal]
+    with kbc.connect() as conn:
+        opted_task = kb.get_task(conn, opted)
+        assert opted_task is not None and opted_task.status == "triage"
+
+
 def test_decompose_with_fanout_creates_children(kanban_home):
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="ship a feature", triage=True)

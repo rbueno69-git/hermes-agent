@@ -813,6 +813,8 @@ When a new task omits its tenant, creation inherits the first nonempty tenant
 among its parents, in supplied order. An explicit tenant (including the worker's
 active tenant passed by tools) wins. Boards remain the hard isolation boundary.
 
+**Per-task opt-out** — Put `no_auto_decompose: true` on its own line in a Triage task's body to keep that task for manual decomposition even when the board is in Auto mode. A bare `no_auto_decompose` line also opts out; `no_auto_decompose: false` does not. Manual `decompose <id>` still works. The dispatcher skips opted-out tasks without spending an auxiliary-model call.
+
 **Manual** — `kanban.auto_decompose: false`. Triage tasks stay in triage until you act. Click the **⚗ Decompose** button on a card, run `hermes kanban decompose <id>` (or `--all`), or use `/kanban decompose <id>` from a chat. This matches the pre-decomposer behavior of the board, useful when you want full control over what runs when.
 
 **Important boundary:** Manual mode disables only the built-in Triage decomposer. It does not prevent a profile from calling `kanban_create`, and it does not disable creator-session wake-ups. With `kanban.auto_subscribe_on_create: true`, a task's terminal event resumes the originating agent with a synthetic status turn so it can inspect the handoff and decide whether genuinely new follow-up work is needed. Set `auto_subscribe_on_create: false` when task completion should remain passive. For provenance, built-in decomposer children use `created_by=auto-decomposer`; tasks created by a resumed profile carry that profile name instead.

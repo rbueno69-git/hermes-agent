@@ -3938,9 +3938,25 @@ def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     expected_run_id: Optional[int] = None,
 ) -> bool:
-    """Park in ``scheduled`` (waiting on time, not a human; not dispatchable)
-    until ``unblock_task`` re-gates it or a typed deadline becomes due."""
+    """Park until a deadline or explicit unblock, but never detach a live run.
+
+    A running task may be parked only after its local, identified worker has
+    exited. A missing PID or remote claim is not evidence that the worker is
+    gone; dropping its claim would permit a second writer at the deadline.
+    """
     with write_txn(conn):
+        running = conn.execute(
+            "SELECT status, claim_lock, worker_pid, worker_started_at "
+            "FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if running is not None and running["status"] == "running":
+            from hermes_cli.kanban_db_dispatch import _worker_alive
+
+            if (not running["claim_lock"]
+                    or not str(running["claim_lock"]).startswith(_host_prefix())
+                    or not running["worker_pid"]
+                    or _worker_alive(running["worker_pid"], running["worker_started_at"])):
+                return False
         params: list[Any] = [task_id]
         sql = """
             UPDATE tasks
@@ -3948,7 +3964,8 @@ def schedule_task(
                    block_kind   = NULL,
                    claim_lock   = NULL,
                    claim_expires= NULL,
-                   worker_pid   = NULL
+                   worker_pid   = NULL,
+                   worker_started_at = NULL
              WHERE id = ?
                AND status IN ('todo', 'ready', 'running', 'blocked')
         """

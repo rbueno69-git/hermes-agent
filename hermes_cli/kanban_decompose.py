@@ -107,6 +107,13 @@ Default assignee (used when no profile fits a task): {default_assignee}
 
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
+_NO_AUTO_DECOMPOSE = re.compile(
+    r"(?im)^\s*no_auto_decompose\s*(?::|=)?\s*(?:true|yes|1)?\s*$"
+)
+
+
+def _auto_decompose_disabled(body: Optional[str]) -> bool:
+    return bool(_NO_AUTO_DECOMPOSE.search(body or ""))
 
 
 @dataclass
@@ -312,6 +319,8 @@ def decompose_task(
     task, reason = _load_triage_task(task_id)
     if task is None:
         return DecomposeOutcome(task_id, False, reason)
+    if author == "auto-decomposer" and _auto_decompose_disabled(task.body):
+        return DecomposeOutcome(task_id, False, "task opted out of auto-decomposition")
 
     routing = _load_routing(root_assignee=task.assignee)
     raw, reason = _call_aux(
@@ -336,8 +345,8 @@ def decompose_task(
     return _apply_fanout(task_id, parsed, routing, audit_author)
 
 
-def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
-    """Return task ids currently in the triage column."""
+def list_triage_ids(*, tenant: Optional[str] = None, auto_only: bool = False) -> list[str]:
+    """Return triage ids; the dispatcher skips explicit auto-decomposition opt-outs."""
     with kbc.connect_closing() as conn:
         rows = kb.list_tasks(conn, status="triage", tenant=tenant, limit=1000)
-    return [row.id for row in rows]
+    return [row.id for row in rows if not auto_only or not _auto_decompose_disabled(row.body)]

@@ -53,7 +53,11 @@ def _task_in(client, src: str) -> str:
         if src == "todo":
             assert client.patch(f"/k/tasks/{tid}", json={"status": "todo"}).status_code == 200
         elif src == "running":
-            assert kb.claim_task(conn, tid) is not None
+            claim = kb.claim_task(conn, tid)
+            assert claim is not None
+            # A stopped worker is safe to park; an unverified/live worker is not.
+            from hermes_cli.kanban_db_dispatch import _set_worker_pid
+            _set_worker_pid(conn, tid, 999999, claim_lock=claim.claim_lock)
         elif src == "blocked":
             assert kb.block_task(conn, tid, reason="x")
         elif src == "scheduled":
