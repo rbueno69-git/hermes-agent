@@ -211,3 +211,51 @@ def test_long_question_cannot_hide_approval_labels(board):
     g = Gate(**{**gate(parent).__dict__, "question": "q" * 4096})
     with pytest.raises(ValueError, match="question"):
         GateStore(db, owner="producer").submit(g, now=1000)
+
+
+def test_producer_requires_authenticated_subscription_before_queueing(board, tmp_path):
+    from hermes_cli.kanban_gate_producer import produce_gate
+    from hermes_cli.kanban_db_notify import add_notify_sub
+
+    db, parent, _ = board
+    g = linked_gate(parent)
+    ledger = tmp_path / "approvals.jsonl"
+    ledger.write_text('{"work_item":"org/repo#21","status":"approved_terminal",'
+                      '"head_sha":"' + "a" * 40 + '","contract_digest_sha256":"' + "b" * 64 + '"}\n')
+    live = {"item_key": g.item_key, "head_sha": g.head_sha, "digest": g.digest}
+    with pytest.raises(ValueError, match="authenticated Telegram subscription"):
+        produce_gate(db, g, live_item=live, issue_ledger=ledger, now=1000)
+    with connect(db) as conn:
+        add_notify_sub(conn, task_id=parent, platform="telegram", chat_id="42", user_id="7",
+                       notifier_profile="default")
+    assert produce_gate(db, g, live_item=live, issue_ledger=ledger, now=1000) == "pending"
+    assert produce_gate(db, g, live_item=live, issue_ledger=ledger, now=1001) == "pending"
+    assert GateStore(db, owner="reader").get(g.key())["state"] == "pending"
+
+
+def test_cli_producer_accepts_exact_manifest_without_free_text_inference(board, tmp_path, monkeypatch):
+    import json
+    from dataclasses import asdict
+    from argparse import Namespace
+    from hermes_cli import kanban
+    from hermes_cli.kanban_db_notify import add_notify_sub
+
+    db, parent, _ = board
+    g = Gate(**{**linked_gate(parent).__dict__, "expires_at": 9999999999})
+    with connect(db) as conn:
+        add_notify_sub(conn, task_id=parent, platform="telegram", chat_id="42", user_id="7",
+                       notifier_profile="default")
+    ledger = tmp_path / "approvals.jsonl"
+    ledger.write_text('{"work_item":"org/repo#21","status":"approved_terminal",'
+                      '"head_sha":"' + "a" * 40 + '","contract_digest_sha256":"' + "b" * 64 + '"}\n')
+    manifest = tmp_path / "request.json"
+    manifest.write_text(json.dumps({"gate": asdict(g), "live_item": {
+        "item_key": g.item_key, "head_sha": g.head_sha, "digest": g.digest}}))
+    monkeypatch.setattr(kanban.kb, "kanban_db_path", lambda *a, **k: db)
+    args = Namespace(manifest=str(manifest), issue_ledger=str(ledger))
+    assert kanban._cmd_gate_submit(args) == 0
+    assert GateStore(db, owner="reader").get(g.key())["state"] == "pending"
+    manifest.write_text(json.dumps({"gate": {**asdict(g), "board": "other"}, "live_item": {
+        "item_key": g.item_key, "head_sha": g.head_sha, "digest": g.digest}}))
+    with pytest.raises(ValueError, match="selected Kanban board"):
+        kanban._cmd_gate_submit(args)

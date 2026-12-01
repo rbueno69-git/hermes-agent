@@ -210,7 +210,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
-    "request-review", "request-changes", "reopen-review",
+    "request-review", "request-changes", "reopen-review", "gate-submit",
     "gc",
 })
 
@@ -1353,6 +1353,26 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
                              ("task_id", "ok", "reason", "fanout", "child_ids", "new_title"), _decompose_ok_line)
 
 
+def _cmd_gate_submit(args: argparse.Namespace) -> int:
+    """Produce a typed decision; never infer authority from a block reason."""
+    from hermes_cli.kanban_gate import Gate
+    from hermes_cli.kanban_gate_producer import produce_gate
+
+    payload = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or set(payload) != {"gate", "live_item"}:
+        raise ValueError("gate manifest must contain exactly gate and live_item")
+    raw = payload["gate"]
+    if not isinstance(raw, dict) or not isinstance(payload["live_item"], dict):
+        raise ValueError("gate and live_item must be objects")
+    gate = Gate(**{**raw, "choices": tuple(raw["choices"])})
+    if gate.board != kb.get_current_board():
+        raise ValueError("gate board differs from selected Kanban board")
+    state = produce_gate(kb.kanban_db_path(), gate, live_item=payload["live_item"],
+                         issue_ledger=Path(args.issue_ledger) if args.issue_ledger else None)
+    print(json.dumps({"gate_key": gate.key(), "state": state, "task_id": gate.task_id}))
+    return 0
+
+
 _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
@@ -1368,6 +1388,7 @@ _HANDLERS = {
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
+    "gate-submit": _cmd_gate_submit,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,
     "assignees": _cmd_assignees, "notify-subscribe": _cmd_notify_subscribe,
     "notify-list": _cmd_notify_list, "notify-unsubscribe": _cmd_notify_unsubscribe,
