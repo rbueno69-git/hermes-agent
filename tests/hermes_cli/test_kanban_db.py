@@ -320,6 +320,19 @@ def test_recompute_ready_wakes_only_due_typed_scheduled_marker(kanban_home):
         assert kb.get_task(conn, fractional).status == "ready"
 
 
+def test_due_schedule_wakes_with_punctuation_after_timestamp(kanban_home):
+    due = 1_800_000_000
+    due_iso = datetime.fromtimestamp(due, UTC).isoformat()
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="punctuated deadline", assignee="ops")
+        assert kb.schedule_task(
+            conn, task_id, reason=f"SCHEDULED_UNTIL={due_iso}; resume after drain",
+        )
+        assert kb.recompute_ready(conn, now=due - 1) == 0
+        assert kb.recompute_ready(conn, now=due) == 1
+        assert kb.get_task(conn, task_id).status == "ready"
+
+
 def test_due_schedule_is_explicit_continuation_of_existing_pr(kanban_home):
     due = 1_800_000_000
     due_iso = datetime.fromtimestamp(due, UTC).isoformat()

@@ -1985,7 +1985,7 @@ _SCHEDULED_UNTIL_RE = re.compile(
     r"(?:^|\s)SCHEDULED_UNTIL="
     r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?"
     r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))"
-    r"(?=\s|$)"
+    r"(?=\s|;|$)"
 )
 _GITHUB_PR_COMMENT_RE = re.compile(
     r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+", re.IGNORECASE,
