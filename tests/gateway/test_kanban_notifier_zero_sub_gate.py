@@ -78,6 +78,9 @@ def test_zero_sub_board_is_never_opened_writable(tmp_path, monkeypatch):
     adapter = RecordingAdapter()
     runner = _make_runner(adapter)
 
+    # Block-event wake has its own durable consumer and may writable-open a
+    # zero-sub board. This assertion is about the notification collector only.
+    monkeypatch.setattr("gateway.kanban_block_wake.wake_boards", lambda: [])
     with patch.object(kbc, "connect", wraps=kbc.connect) as spy_connect:
         asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
 

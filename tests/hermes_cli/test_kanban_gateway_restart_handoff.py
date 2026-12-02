@@ -24,6 +24,9 @@ def worker_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    # This suite exercises worker handoff, not sealed-payload PATH discovery.
+    # Avoid probing the installation manifest outside the isolated home.
+    monkeypatch.setattr("tools.environments.local._resolve_hermes_bin_dir", lambda: None)
 
     workspace = tmp_path / "candidate-worktree"
     workspace.mkdir()
