@@ -2496,7 +2496,7 @@ def mark_job_run(
                 return False
         now = _hermes_now().isoformat()
         extra = extra_fire.is_extra(job)  # read before the outcome clears the claim
-        held = extra_fire.held_markers(job) if extra else {}
+        held = extra_fire.held_markers(job)  # a fresh trigger can arrive during either kind of fire
         _record_run_outcome(job, success, error, delivery_error, status, now)
         job.update(held)  # a run-now queued mid-run is its own fire, not this one
         if execution_id is not None:  # retire ids recovery can no longer replay; latest stays last
@@ -2506,6 +2506,13 @@ def mark_job_run(
             extra_fire.settle(job, now)
         else:
             _advance_after_run(job, now, ladder_rung=ladder_rung)
+            if held and not is_terminal_job(job):
+                # A trigger arriving during a scheduled fire belongs to the NEXT fire.
+                # The scheduled fire advances its slot first; then restore the run-now
+                # stamp and save that new slot for its extra-fire claim.
+                held[extra_fire.RESTORE_KEY] = job.get("next_run_at")
+                job.update(held)
+                job["next_run_at"] = held["manual_run_at"]
         from cron import quota_hold
         from cron.unreachable_retry import clear_state, plan_retry
 
