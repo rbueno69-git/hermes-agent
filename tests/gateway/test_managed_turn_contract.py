@@ -66,6 +66,33 @@ def test_kanban_bootstrap_carries_prior_budget_history_into_worker(tmp_path, mon
                          [{'role': 'user', 'content': 'prepared rollback'}])]
 
 
+def test_goal_loop_later_turn_keeps_prior_budget_history(monkeypatch):
+    from gateway import session_kanban
+    from agent import kanban_turn_recovery
+    from hermes_cli import goals
+    prior = [{'role': 'user', 'content': 'backup created in earlier run'},
+             {'role': 'assistant', 'content': 'backup verified'}]
+    fresh = [{'role': 'user', 'content': 'next task turn'}]
+    observed = []
+    class Agent:
+        session_id = 'local-new-session'
+        def run_conversation(self, prompt, **kwargs):
+            observed.append(kwargs['conversation_history'])
+            return {'final_response': 'continue', 'completed': True}
+    monkeypatch.setattr('agent.skill_commands.build_preloaded_skills_prompt',
+                        lambda skills, task_id: ('', [], []))
+    monkeypatch.setattr(kanban_turn_recovery, 'recover_failed_kanban_turns',
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(session_kanban, '_stored_conversation', lambda agent: fresh)
+    monkeypatch.setattr(goals, 'run_kanban_goal_loop', lambda **kwargs: kwargs['run_turn']('next'))
+    context = {'skills': [], 'context': 'task instructions', 'goal_mode': True,
+               'goal_max_turns': 2, 'task_id': 't-budget', 'goal_text': 'finish task'}
+    frame = {'text': 'continue', 'policy': {'request_json': json.dumps({
+        'resume_history': prior, 'resume_progress': 'resume'})}}
+    session_kanban._run_task_turns(Agent(), frame, [], context)
+    assert observed == [prior, prior + fresh]
+
+
 @pytest.mark.parametrize('finite, unattended', [(False, False), (True, False), (True, True)])
 def test_child_executes_under_finite_policy_and_preserves_receipt(tmp_path, monkeypatch, finite, unattended):
     from agent import managed_worker as worker
