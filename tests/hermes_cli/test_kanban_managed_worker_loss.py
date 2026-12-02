@@ -222,6 +222,67 @@ def test_gateway_restart_interruption_requeues_without_spending_failure_budget(b
     ))
 
 
+def test_gateway_stop_marks_exact_managed_attempt_without_user_stop_race(board):
+    from hermes_cli.kanban_owner_recovery import mark_gateway_stop
+    dead_gateway = _absent_pid(base=3_955_250)
+    run_id = board.running("t_restart_drain", owner_pid=dead_gateway)
+    row = board.state("t_restart_drain")
+    context = {"db": str(board.conn.execute("PRAGMA database_list").fetchone()[2]),
+               "task_id": "t_restart_drain", "run_id": run_id,
+               "claim_lock": row["claim_lock"]}
+    assert mark_gateway_stop(context, owner_pid=dead_gateway) is True
+    board.event("t_restart_drain", run_id, "worker_bound", {
+        "pid": row["worker_pid"], "claim_lock": row["claim_lock"],
+    }, NOW - 10)
+    board.event("t_restart_drain", run_id, "worker_result", {
+        "pid": row["worker_pid"], "claim_lock": row["claim_lock"], "exit_code": 130,
+    }, NOW - 1)
+    board.conn.commit()
+    board.tick(failure_limit=5)
+    assert board.state("t_restart_drain")["status"] == "ready"
+    assert board.state("t_restart_drain")["consecutive_failures"] == 0
+
+
+def test_gateway_stop_marker_rejects_finished_or_stale_attempt(board):
+    from hermes_cli.kanban_owner_recovery import mark_gateway_stop
+    owner_pid = _absent_pid(base=3_955_350)
+    run_id = board.running("t_stopped_first", owner_pid=owner_pid)
+    row = board.state("t_stopped_first")
+    context = {"db": str(board.conn.execute("PRAGMA database_list").fetchone()[2]),
+               "task_id": "t_stopped_first", "run_id": run_id,
+               "claim_lock": row["claim_lock"]}
+    board.event("t_stopped_first", run_id, "worker_result", {
+        "pid": row["worker_pid"], "claim_lock": row["claim_lock"], "exit_code": 130,
+    }, NOW - 1)
+    board.conn.commit()
+    assert mark_gateway_stop(context, owner_pid=owner_pid) is False
+    assert mark_gateway_stop({**context, "run_id": run_id + 1}, owner_pid=owner_pid) is False
+    assert not list(board.conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id='t_stopped_first' AND kind='gateway_stop'"
+    ))
+
+
+def test_gateway_stop_marker_does_not_wait_for_dispatcher_busy_timeout(board):
+    import sqlite3
+    from hermes_cli.kanban_owner_recovery import mark_gateway_stop
+    owner_pid = _absent_pid(base=3_955_450)
+    run_id = board.running('t_stop_busy', owner_pid=owner_pid)
+    row = board.state('t_stop_busy')
+    db_path = board.conn.execute('PRAGMA database_list').fetchone()[2]
+    context = {'db': db_path, 'task_id': 't_stop_busy', 'run_id': run_id,
+               'claim_lock': row['claim_lock']}
+    lock = sqlite3.connect(db_path, isolation_level=None)
+    lock.execute('BEGIN IMMEDIATE')
+    try:
+        start = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError, match='locked'):
+            mark_gateway_stop(context, owner_pid=owner_pid)
+        assert time.monotonic() - start < 2
+    finally:
+        lock.execute('ROLLBACK')
+        lock.close()
+
+
 def test_deliberate_interruption_without_worker_loss_still_charges_failure(board):
     """Dead-owner evidence alone must not turn Stop/cancellation into a restart retry."""
     dead_gateway = _absent_pid(base=3_955_500)
@@ -278,6 +339,52 @@ def test_replacement_gateway_recovers_a_block_already_charged_during_shutdown(bo
         "AND kind='restart_recovered' ORDER BY id DESC LIMIT 1"
     ).fetchone()
     assert json.loads(event[0])["run_id"] == run_id
+
+
+def test_shutdown_stop_marker_refunds_breaker_race_after_owner_exits(board):
+    from hermes_cli.kanban_owner_recovery import mark_gateway_stop
+    dead_gateway = _absent_pid(base=3_956_250)
+    run_id = board.running("t_shutdown_race_130", owner_pid=dead_gateway)
+    row = board.state("t_shutdown_race_130")
+    context = {"db": str(board.conn.execute("PRAGMA database_list").fetchone()[2]),
+               "task_id": "t_shutdown_race_130", "run_id": run_id,
+               "claim_lock": row["claim_lock"]}
+    assert mark_gateway_stop(context, owner_pid=dead_gateway)
+    board.event("t_shutdown_race_130", run_id, "crashed",
+                {"exit_kind": "nonzero_exit", "exit_code": 130}, NOW - 1)
+    board.conn.execute("UPDATE task_runs SET status='crashed', outcome='crashed', ended_at=? WHERE id=?",
+                       (NOW - 1, run_id))
+    board.conn.execute("UPDATE tasks SET status='blocked', claim_lock=NULL, claim_expires=NULL, "
+                       "worker_pid=NULL, worker_started_at=NULL, current_run_id=NULL, "
+                       "consecutive_failures=5 WHERE id='t_shutdown_race_130'")
+    board.event("t_shutdown_race_130", run_id, "gave_up",
+                {"trigger_outcome": "crashed", "retry_status": "ready"}, NOW - 1)
+    board.conn.commit()
+    board.tick(failure_limit=5)
+    assert board.state("t_shutdown_race_130")["status"] == "ready"
+    assert board.state("t_shutdown_race_130")["consecutive_failures"] == 4
+
+
+def test_shutdown_stop_marker_refunds_ready_attempt_after_owner_exits(board):
+    from hermes_cli.kanban_owner_recovery import mark_gateway_stop
+    dead_gateway = _absent_pid(base=3_956_350)
+    run_id = board.running("t_shutdown_ready_130", owner_pid=dead_gateway)
+    row = board.state("t_shutdown_ready_130")
+    context = {"db": str(board.conn.execute("PRAGMA database_list").fetchone()[2]),
+               "task_id": "t_shutdown_ready_130", "run_id": run_id,
+               "claim_lock": row["claim_lock"]}
+    assert mark_gateway_stop(context, owner_pid=dead_gateway)
+    board.event("t_shutdown_ready_130", run_id, "crashed",
+                {"exit_kind": "nonzero_exit", "exit_code": 130}, NOW - 1)
+    board.conn.execute("UPDATE task_runs SET status='crashed', outcome='crashed', ended_at=? WHERE id=?",
+                       (NOW - 1, run_id))
+    board.conn.execute("UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL, "
+                       "worker_pid=NULL, worker_started_at=NULL, current_run_id=NULL, "
+                       "consecutive_failures=1 WHERE id='t_shutdown_ready_130'")
+    board.conn.commit()
+    board.tick(failure_limit=5)
+    assert board.state("t_shutdown_ready_130")["status"] == "ready"
+    assert board.state("t_shutdown_ready_130")["consecutive_failures"] == 0
 
 
 def test_terminal_provider_failure_stays_blocked_across_gateway_restart(board):
