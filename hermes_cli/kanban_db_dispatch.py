@@ -1584,6 +1584,8 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
+    expected_run_id: int | None = None,
+    expected_claim_lock: str | None = None,
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
     non-success path funnels through here so ``consecutive_failures`` stays
@@ -1608,17 +1610,37 @@ def _record_task_failure(
     error = error[:500]
     with _kb.write_txn(conn):
         row = conn.execute(
-            "SELECT consecutive_failures, status, max_retries, current_run_id "
+            "SELECT consecutive_failures, status, max_retries, current_run_id, claim_lock "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
-        if row is None:
+        if (row is None or (end_run and row["current_run_id"] is None)
+                or (expected_run_id is not None and row["current_run_id"] != expected_run_id)
+                or (expected_claim_lock is not None and row["claim_lock"] != expected_claim_lock)):
             return False
         retry_status = (
             _kb._retry_status_for_run(conn, task_id, row["current_run_id"])
             if release_claim
             else ("review" if row["status"] == "review" else "ready")
         )
-        failures = int(row["consecutive_failures"]) + (0 if infrastructure else 1)
+        budget_exhausted = (outcome == "timed_out" and end_run and release_claim
+                            and _is_budget_exhaustion_data(event_payload_extra or {}))
+        previous_budget_runs = 0
+        if budget_exhausted:
+            previous_budget_runs = sum(
+                run["outcome"] == "timed_out" and
+                _is_budget_exhaustion_data(_kb._json_dict(run["metadata"]))
+                for run in conn.execute(
+                    "SELECT outcome, metadata FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL",
+                    (task_id,),
+                )
+            )
+            event_payload_extra = {**event_payload_extra,
+                                   "budget_continuations": previous_budget_runs + 1}
+            if previous_budget_runs >= 3:
+                force_trip = True
+                progress = str(event_payload_extra.get("progress_summary") or "")[:300]
+                error = (f"Fourth iteration-budget exhaustion; accumulated progress: {progress}")[:500]
+        failures = int(row["consecutive_failures"]) + (0 if infrastructure or budget_exhausted else 1)
 
         # Per-task override wins over caller-supplied and default thresholds.
         task_override = _kb._row_get(row, "max_retries")
@@ -1627,7 +1649,7 @@ def _record_task_failure(
         else:
             effective_limit, limit_source = int(failure_limit), "dispatcher"
 
-        if infrastructure or not (force_trip or failures >= effective_limit):
+        if infrastructure or not (force_trip or (not budget_exhausted and failures >= effective_limit)):
             if release_claim:
                 # Spawn path: restore the claimed source phase + clear claim.
                 conn.execute(

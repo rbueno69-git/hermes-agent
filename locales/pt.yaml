@@ -256,6 +256,8 @@ gateway:
       reason_suffix: ": {value}"
       failed_n_times: "falhou {count} vezes seguidas"
       kept_failing: "continuou falhando"
+      budget_continuing: "⏱ {head} esgotou as {budget} iterações deste run; o progresso foi salvo e a task ficou na fila para continuar automaticamente."
+      budget_blocked: "⛔ {head} bloqueada após {attempts} runs esgotarem o orçamento de {budget} iterações. Progresso salvo: {progress}. Inspecione `hermes kanban log {task_id}` antes de retomar."
       last_error: " (último: {value})"
       gave_up: "⛔ {head} agora está bloqueada: {count}{last}. Corrija a causa e depois execute `hermes kanban unblock {task_id}` (ou `hermes kanban reassign {task_id}`). Logs: `hermes kanban log {task_id}`."
       limit_minutes: "seu limite de {minutes} minutos"

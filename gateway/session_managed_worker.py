@@ -78,6 +78,17 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
         'yolo': _session_yolo(authority, live.route, policy),
         **({'surface_v1': row['payload']['surface_v1']} if row['payload'].get('surface_v1') else {}),
         **({'display_v1': row['payload']['display_v1']} if row['payload'].get('display_v1') else {})})
+    if policy.kanban_json is not None:
+        from gateway.session_persistence import authority_persistence
+        from persistence_assembly import store_location
+        from gateway.session_kanban import _budget_continuation
+        store = authority_persistence(authority)
+        history, progress = _budget_continuation(
+            store, store_location(store.scope) or store.scope.profile_dir,
+            json.loads(policy.kanban_json))
+        if history or progress:
+            request['resume_history'] = history
+            request['resume_progress'] = progress
     from gateway.session_worker_construct import construct_inputs
     request['construct_v1'] = construct_inputs(authority, policy, live.source.chat_id, live.source)
     # This owner consumes the worker's ACTIVITY_FRAME, often enough for its wedge timeout.

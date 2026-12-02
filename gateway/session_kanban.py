@@ -417,13 +417,68 @@ def _stored_conversation(agent):
     return [message.as_openai_message() for message in store.messages.read_conversation(agent.session_id)]
 
 
+def _budget_continuation(store, store_path, context):
+    """Owner-side restore of the preceding budget attempt, bound to this task/profile."""
+    from hermes_cli.kanban_db_dispatch import _is_budget_exhaustion_data
+    if not all(context.get(key) for key in ('db', 'task_id', 'run_id')):
+        return [], ''
+    with closing(sqlite3.connect(Path(context['db']).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        previous_runs = conn.execute(
+            "SELECT id, metadata FROM task_runs WHERE task_id=? AND id<? "
+            "ORDER BY id DESC LIMIT 3", (context['task_id'], context['run_id']),
+        ).fetchall()
+        if not previous_runs or not _is_budget_exhaustion_data(
+                json.loads(previous_runs[0]['metadata'] or '{}')):
+            return [], ''
+        metadata = json.loads(previous_runs[0]['metadata'] or '{}')
+        owners = []
+        for previous in previous_runs:
+            if not _is_budget_exhaustion_data(json.loads(previous['metadata'] or '{}')):
+                break
+            owner = conn.execute(
+                "SELECT payload FROM task_events WHERE task_id=? AND run_id=? "
+                "AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
+                (context['task_id'], previous['id']),
+            ).fetchone()
+            if not owner:
+                break
+            owners.append(json.loads(owner['payload']))
+    summary = str(metadata.get('progress_summary') or '')[:500]
+    progress = (f"Continue task {context['task_id']} from its prior iteration-budget checkpoint. "
+                f"Progress: {summary}. Do not redo completed steps; verify live state before writes.")
+    if not owners:
+        return [], progress
+    prior = []
+    for admitted in reversed(owners):
+        sid = admitted.get('session_id')
+        # The task event is a pointer, never cross a storage/profile boundary.
+        if (not isinstance(sid, str) or not sid.startswith('local-')
+                or not store_path or Path(admitted.get('db', '')).resolve() != Path(store_path).resolve()):
+            return [], progress
+        prior.extend(msg.as_openai_message() for msg in store.messages.read_conversation(sid))
+    # The entire bootstrap is a 4 MiB JSONL frame. Keep a complete recent user
+    # turn (not an orphaned tool result), leaving room for policy/config and the
+    # progress note. Earlier work remains in the durable transcript and board.
+    limit = 2 * 1024 * 1024
+    starts = [i for i, message in enumerate(prior) if message.get('role') == 'user']
+    for start in starts:
+        candidate = prior[start:]
+        if len(json.dumps(candidate, ensure_ascii=True).encode()) <= limit:
+            return candidate, progress
+    return [], progress
+
+
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
     if missing and not loaded:
         raise ValueError('kanban_skills_unavailable')
-    prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
-    result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
+    request = json.loads(frame['policy']['request_json'])
+    previous_history, progress = request.get('resume_history', []), request.get('resume_progress', '')
+    prompt = '\n\n'.join(p for p in (skills, context['context'], progress, frame['text']) if p)
+    result = agent.run_conversation(prompt, conversation_history=previous_history or history,
+                                    turn_author=KANBAN_TURN_AUTHOR)
 
     def recover(nudge):
         nonlocal result

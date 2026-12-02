@@ -469,6 +469,14 @@ def _fmt_block_loop_detected(ev, n) -> tuple:
 
 
 def _fmt_gave_up(ev, n) -> tuple:
+    from hermes_cli.kanban_db_dispatch import _is_budget_exhaustion_data
+    payload = ev.payload or {}
+    if _is_budget_exhaustion_data(payload):
+        return t("gateway.kanban.ping.budget_blocked", head=n.head,
+                 budget=payload['budget_max'],
+                 attempts=payload.get('budget_continuations', 4),
+                 progress=str(payload.get('progress_summary') or '')[:160],
+                 task_id=n.task_id), None, None
     # The dispatcher auto-blocked the task after ``failures`` consecutive non-success attempts
     # (spawn failure, crash, or timeout alike): it is now Blocked and waiting for a human.
     failures = _payload(ev, "failures")
@@ -479,6 +487,11 @@ def _fmt_gave_up(ev, n) -> tuple:
 
 
 def _fmt_timed_out(ev, n) -> tuple:
+    from hermes_cli.kanban_db_dispatch import _is_budget_exhaustion_data
+    payload = ev.payload or {}
+    if _is_budget_exhaustion_data(payload):
+        return t("gateway.kanban.ping.budget_continuing", head=n.head,
+                 budget=payload['budget_max']), None, None
     limit = int(_payload(ev, "limit_seconds") or 0)
     minutes = max(1, round(limit / 60)) if limit else 0
     span = t("gateway.kanban.ping.limit_minutes", minutes=minutes) if minutes else t("gateway.kanban.ping.limit_generic")

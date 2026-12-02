@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock
 
 import pytest
+import hermes_bootstrap  # bootstrap once at collection, before the test home I/O guard
 
 from agent.turn_finalizer import finalize_turn
 
@@ -168,6 +169,8 @@ def test_pending_response_does_not_mask_later_terminal_exit(
 def test_pending_response_records_kanban_timeout(monkeypatch):
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
     monkeypatch.setenv("HERMES_KANBAN_TASK", "task-123")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "42")
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "claim-42")
     record = MagicMock(name="record_task_failure")
     conn = SimpleNamespace(close=lambda: None)
     monkeypatch.setattr("hermes_cli.kanban_db_connect.connect", lambda: conn)
@@ -189,8 +192,24 @@ def test_pending_response_records_kanban_timeout(monkeypatch):
         outcome="timed_out",
         release_claim=True,
         end_run=True,
-        event_payload_extra={"budget_used": 60, "budget_max": 60},
+        expected_run_id=42,
+        expected_claim_lock="claim-42",
+        event_payload_extra={"budget_used": 60, "budget_max": 60,
+                             "progress_summary": "composed report"},
     )
+
+
+def test_budget_does_not_release_claim_after_failed_transcript_flush(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "task-123")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "42")
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "claim-42")
+    record = MagicMock()
+    monkeypatch.setattr("hermes_cli.kanban_db_dispatch._record_task_failure", record)
+    agent = _LimitAgent()
+    monkeypatch.setattr(agent, '_persist_session', lambda messages, conversation_history: False)
+    _finalize(agent, final_response=None, exit_reason="unknown",
+              pending_verification_response="checkpoint")
+    record.assert_not_called()
 
 
 def test_published_pending_candidate_is_not_duplicated_by_finalizer(monkeypatch):
@@ -262,16 +281,8 @@ def test_bounded_fallback_records_kanban_failure_when_interrupted(monkeypatch):
         _turn_exit_reason="interrupted_by_user",
     )
 
-    # The bounded fallback must fire even though interrupted=True
-    # makes budget_fallback_eligible=False.
-    record.assert_called_once()
-    args, kwargs = record.call_args
-    assert args[1] == "task-456"
-    assert kwargs["outcome"] == "timed_out"
-    assert kwargs["release_claim"] is True
-    assert kwargs["end_run"] is True
-    assert kwargs["event_payload_extra"]["budget_used"] == 60
-    assert kwargs["event_payload_extra"]["budget_max"] == 60
+    # A user interrupt at the numeric limit is not a resumable budget checkpoint.
+    record.assert_not_called()
 
 
 def test_bounded_fallback_records_kanban_failure_when_failed(monkeypatch):
@@ -302,10 +313,8 @@ def test_bounded_fallback_records_kanban_failure_when_failed(monkeypatch):
         _turn_exit_reason="provider_failure",
     )
 
-    record.assert_called_once()
-    args, kwargs = record.call_args
-    assert args[1] == "task-789"
-    assert kwargs["outcome"] == "timed_out"
+    # A provider failure at the numeric limit must spend the real-error path instead.
+    record.assert_not_called()
 
 
 def test_bounded_fallback_does_not_fire_without_kanban_task(monkeypatch):

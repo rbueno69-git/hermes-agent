@@ -7,6 +7,8 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+import run_agent  # bootstrap once at collection, before the test home I/O guard
+from gateway.session_managed_worker import _bootstrap as managed_bootstrap
 
 
 def assignment(tmp_path, monkeypatch, *, finite=True, unattended=False, yolo=False):
@@ -25,6 +27,43 @@ def assignment(tmp_path, monkeypatch, *, finite=True, unattended=False, yolo=Fal
     scope = {'profile_id': str(tmp_path), 'session_id': 'sid', 'execution_id': 'x', 'generation': 1,
              'pid': os.getpid(), 'birth': 0, 'secret': 's', 'epoch': 1}
     return _bootstrap(authority, ref, row, policy, scope), (authority, ref, row, policy, scope)
+
+
+def test_kanban_bootstrap_carries_prior_budget_history_into_worker(tmp_path, monkeypatch):
+    from gateway import session_kanban
+    from agent.managed_worker import validate_bootstrap
+    _, (authority, ref, row, policy, scope) = assignment(tmp_path, monkeypatch)
+    policy = replace(policy, kanban_json=json.dumps({'task_id': 't_example', 'run_id': 2,
+                                                      'db': str(tmp_path / 'board.db')}))
+    seen = []
+    monkeypatch.setattr('gateway.session_persistence.authority_persistence', lambda authority: SimpleNamespace(
+        scope=SimpleNamespace(profile_dir=tmp_path)))
+    monkeypatch.setattr('persistence_assembly.store_location', lambda scope: tmp_path / 'state.db')
+    def restore(store, path, context):
+        seen.append((path, context))
+        return [{'role': 'user', 'content': 'prepared rollback'}], 'continue after rollback'
+    monkeypatch.setattr(session_kanban, '_budget_continuation', restore)
+    wire = validate_bootstrap(json.loads(json.dumps(managed_bootstrap(authority, ref, row, policy, scope))))
+    request = json.loads(wire['policy']['request_json'])
+    assert request['resume_history'] == [{'role': 'user', 'content': 'prepared rollback'}]
+    assert request['resume_progress'] == 'continue after rollback'
+    assert seen == [(tmp_path / 'state.db', {'task_id': 't_example', 'run_id': 2,
+                                             'db': str(tmp_path / 'board.db')})]
+    observed = []
+    class Agent:
+        session_id = 'local-new-session'
+        def run_conversation(self, prompt, **kwargs):
+            observed.append((prompt, kwargs['conversation_history']))
+            return {'final_response': 'finished', 'completed': True}
+    monkeypatch.setattr('agent.skill_commands.build_preloaded_skills_prompt',
+                        lambda skills, task_id: ('', [], []))
+    wire['policy']['kanban_json'] = json.dumps({**json.loads(wire['policy']['kanban_json']),
+        'skills': [], 'context': 'task instructions', 'goal_mode': False})
+    from gateway.session_kanban import _run_task_turns
+    result = _run_task_turns(Agent(), wire, [], json.loads(wire['policy']['kanban_json']))
+    assert result['final_response'] == 'finished'
+    assert observed == [('task instructions\n\ncontinue after rollback\n\nhello',
+                         [{'role': 'user', 'content': 'prepared rollback'}])]
 
 
 @pytest.mark.parametrize('finite, unattended', [(False, False), (True, False), (True, True)])
@@ -201,7 +240,8 @@ async def test_stop_during_environment_preparation_prevents_bootstrap(tmp_path, 
     authority.adopt_agent = adopt
     ref = SimpleNamespace(session_id='sid')
     row = {'admission_id': 'adm', 'generation': 3}
-    task = asyncio.create_task(managed.execute_managed(authority, ref, row, None))
+    task = asyncio.create_task(managed.execute_managed(
+        authority, ref, row, SimpleNamespace(kanban_json=None)))
     assert await asyncio.to_thread(started.wait, 5)
     authority.pending_stops['sid'] = 3
     release.set()
