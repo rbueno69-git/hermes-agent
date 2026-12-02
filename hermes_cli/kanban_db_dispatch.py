@@ -1460,27 +1460,44 @@ def recover_restart_interrupted_blocks(conn: sqlite3.Connection) -> int:
     recovered = 0
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, consecutive_failures FROM tasks WHERE status='blocked'"
+            "SELECT id, status, consecutive_failures FROM tasks WHERE status IN ('blocked', 'ready')"
         ).fetchall()
         for row in rows:
             task_id = row["id"]
             if _kb._has_sticky_block(conn, task_id):
                 continue
-            gave_up = conn.execute(
-                "SELECT id, run_id, payload FROM task_events "
-                "WHERE task_id=? AND kind='gave_up' ORDER BY id DESC LIMIT 1",
-                (task_id,),
-            ).fetchone()
-            run_id = _kb._row_get(gave_up, "run_id")
-            if run_id is None:
-                continue
-            payload = _kb._json_dict(_kb._row_get(gave_up, "payload"))
-            if payload.get("sticky") or payload.get("trigger_outcome") != "crashed":
-                continue
+            if row["status"] == "blocked":
+                gave_up = conn.execute(
+                    "SELECT id, run_id, payload FROM task_events "
+                    "WHERE task_id=? AND kind='gave_up' ORDER BY id DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                run_id = _kb._row_get(gave_up, "run_id")
+                payload = _kb._json_dict(_kb._row_get(gave_up, "payload"))
+                if run_id is None or payload.get("sticky") or payload.get("trigger_outcome") != "crashed":
+                    continue
+            else:
+                # Below the breaker threshold the same charged attempt is already ready.
+                # Inspect only the most recent *ended* run; never refund an older crash
+                # after a newer run or a manual state transition.
+                latest = conn.execute(
+                    "SELECT id, outcome FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if latest is None or latest["outcome"] != "crashed":
+                    continue
+                run_id = latest["id"]
+                charged = conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id=? AND run_id=? "
+                    "AND kind='crashed' ORDER BY id DESC LIMIT 1",
+                    (task_id, run_id),
+                ).fetchone()
+                if _kb._json_dict(_kb._row_get(charged, "payload")).get("infrastructure"):
+                    continue  # This attempt was never charged; preserve older failures.
             already_recovered = conn.execute(
                 "SELECT 1 FROM task_events WHERE task_id=? AND run_id=? "
-                "AND kind='restart_recovered' AND id>? LIMIT 1",
-                (task_id, run_id, gave_up["id"]),
+                "AND kind='restart_recovered' LIMIT 1",
+                (task_id, run_id),
             ).fetchone()
             if already_recovered is not None:
                 continue
@@ -1496,19 +1513,45 @@ def recover_restart_interrupted_blocks(conn: sqlite3.Connection) -> int:
                 (task_id, run_id),
             ).fetchone()
             if worker_lost is None:
-                continue
+                marker = conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id=? AND run_id=? "
+                    "AND kind='gateway_stop' ORDER BY id DESC LIMIT 1",
+                    (task_id, run_id),
+                ).fetchone()
+                admitted = conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id=? AND run_id=? "
+                    "AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
+                    (task_id, run_id),
+                ).fetchone()
+                crash = conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id=? AND run_id=? "
+                    "AND kind='crashed' ORDER BY id DESC LIMIT 1",
+                    (task_id, run_id),
+                ).fetchone()
+                marker_data = _kb._json_dict(_kb._row_get(marker, "payload"))
+                admitted_data = _kb._json_dict(_kb._row_get(admitted, "payload"))
+                crash_data = _kb._json_dict(_kb._row_get(crash, "payload"))
+                if not (marker_data and marker_data.get("owner_pid") == admitted_data.get("pid")
+                        and crash_data.get("exit_kind") == "nonzero_exit"
+                        and crash_data.get("exit_code") == 130):
+                    continue
             if not owner_interrupted_by_restart(conn, task_id, run_id=run_id):
                 continue
             failures = int(row["consecutive_failures"] or 0)
+            if failures < 1:
+                continue
             resume_status = _kb._retry_status_for_run(conn, task_id, run_id)
+            if row["status"] == "ready" and resume_status != "ready":
+                continue
             cur = conn.execute(
                 "UPDATE tasks SET status=?, consecutive_failures=?, "
-                "last_failure_error=? WHERE id=? AND status='blocked'",
+                "last_failure_error=? WHERE id=? AND status=?",
                 (
                     resume_status,
                     max(0, failures - 1),
                     "gateway restart interrupted the prior attempt; resumed automatically",
                     task_id,
+                    row["status"],
                 ),
             )
             if cur.rowcount != 1:

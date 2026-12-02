@@ -172,6 +172,7 @@ class ManagedWorker:
         self.stopped_at = None
         # The gateway restart/shutdown reason when that stop (not a user's) signalled this worker.
         self.stop_cause = None
+        self.kanban_context = None
         self.writer = threading.Thread(target=self._write_controls, name='managed-control-writer', daemon=True)
         # One dedicated reader thread per worker (never the loop's shared default executor, which
         # parked pipe reads would exhaust). It reads one frame per demand, so the pipe keeps its
@@ -538,7 +539,7 @@ def _compression_ancestors(store, session_id):
     return ancestors[::-1]
 
 
-def _mark_spawning(authority, ref, row):
+def _mark_spawning(authority, ref, row, policy=None):
     """Mark the generation pre-worker: until the worker registers, a gateway stop has nothing to
     signal, so it latches for this generation instead (#134889 GW-22). Set before ``@`` expansion,
     which may await the network, so a Stop there is never lost."""
@@ -546,6 +547,11 @@ def _mark_spawning(authority, ref, row):
     if spawning is None:
         spawning = authority._managed_spawning = {}
     spawning[ref.session_id] = row.get('generation')
+    if policy is not None and policy.kanban_json:
+        contexts = getattr(authority, '_managed_spawning_kanban', None)
+        if contexts is None:
+            contexts = authority._managed_spawning_kanban = {}
+        contexts[ref.session_id] = (row.get('generation'), json.loads(policy.kanban_json))
     return spawning
 
 
@@ -558,6 +564,7 @@ def _stopped_before_spawn(authority, ref, row):
         return False
     del stops[ref.session_id]
     authority._managed_spawning.pop(ref.session_id, None)
+    getattr(authority, '_managed_spawning_kanban', {}).pop(ref.session_id, None)
     _interrupted_before_bootstrap(authority, row, _latched_stop_cause(authority, ref.session_id, generation))
     return True
 
@@ -612,12 +619,16 @@ async def _spawn_registered_worker(authority, ref, row):
     except asyncio.CancelledError:
         # acquire_process owns late-child cleanup; no bootstrap or reservation was sent.
         spawning.pop(ref.session_id, None)
+        getattr(authority, '_managed_spawning_kanban', {}).pop(ref.session_id, None)
         _interrupted_before_bootstrap(authority, row, _latched_stop_cause(authority, ref.session_id, generation))
         return None
     except BaseException:
         spawning.pop(ref.session_id, None)
+        getattr(authority, '_managed_spawning_kanban', {}).pop(ref.session_id, None)
         raise
     worker = ManagedWorker(process)
+    context_row = getattr(authority, '_managed_spawning_kanban', {}).get(ref.session_id)
+    worker.kanban_context = context_row[1] if context_row and context_row[0] == generation else None
     if log_path is not None:
         worker.drain_stderr(log_path)
     workers = getattr(authority, '_managed_workers', None)
@@ -625,6 +636,7 @@ async def _spawn_registered_worker(authority, ref, row):
         workers = authority._managed_workers = {}
     workers[ref.session_id] = worker
     spawning.pop(ref.session_id, None)
+    getattr(authority, '_managed_spawning_kanban', {}).pop(ref.session_id, None)
     worker.stop_cause = _latched_stop_cause(authority, ref.session_id, generation)
     return worker, process
 
@@ -688,14 +700,16 @@ async def execute_managed(authority, ref, row, policy):
     from gateway.run_turn_progress import publish_worker_tool_event
     # This route never passes the inbound prepare step, so the worker would read ``@`` tokens as typed.
     from gateway.session_context_refs import managed_turn_text, refused_turn_result
-    _mark_spawning(authority, ref, row)
+    _mark_spawning(authority, ref, row, policy)
     try:
         text, refusal = await managed_turn_text(authority, row, policy)
     except BaseException:
         authority._managed_spawning.pop(ref.session_id, None)
+        getattr(authority, '_managed_spawning_kanban', {}).pop(ref.session_id, None)
         raise
     if refusal is not None:
         authority._managed_spawning.pop(ref.session_id, None)
+        getattr(authority, '_managed_spawning_kanban', {}).pop(ref.session_id, None)
         authority.pending_results[row['admission_id']] = {'result': refused_turn_result(row, refusal), 'usage': {}}
         return refusal
     if _stopped_before_spawn(authority, ref, row):
@@ -704,6 +718,7 @@ async def execute_managed(authority, ref, row, policy):
     if spawned is None:
         return ''
     worker, process = spawned
+    worker.kanban_context = json.loads(policy.kanban_json) if policy.kanban_json else None
     workers = authority._managed_workers
     # A Stop acknowledged during the env/spawn awaits found no worker and was latched for this
     # generation; consume it in the same step that makes the worker reachable to interrupt_managed.

@@ -217,6 +217,44 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     return settled or (bool(pids) and _owner_process_gone(receipt))
 
 
+def mark_gateway_stop(context: dict, *, owner_pid: int) -> bool:
+    """Bind an actual gateway Stop to one live managed Kanban attempt.
+
+    Call synchronously from the same owner loop that tests and latches the
+    worker's first Stop; a user's earlier Stop must never receive this marker.
+    """
+    import sqlite3
+    from contextlib import closing
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import _sqlite_connect
+    db_path = Path(context["db"])
+    if not db_path.is_file():
+        return False
+    # The shutdown loop cannot wait for the ordinary 120s dispatcher busy
+    # timeout. Use the same tracked connection machinery, but no schema init
+    # and a short transaction deadline; failure leaves the retry charged.
+    with closing(_sqlite_connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=100")
+        with kb.write_txn(conn):
+            task = conn.execute(
+                "SELECT status, current_run_id, claim_lock FROM tasks WHERE id=?",
+                (context["task_id"],),
+            ).fetchone()
+            if not task or (task["status"], task["current_run_id"], task["claim_lock"]) != (
+                "running", context["run_id"], context["claim_lock"]
+            ):
+                return False
+            admission = _latest_run_event(conn, context["task_id"], "owner_admitted")
+            if admission.get("pid") != owner_pid:
+                return False
+            if _latest_run_event(conn, context["task_id"], "worker_result"):
+                return False
+            kb._append_event(conn, context["task_id"], "gateway_stop",
+                             {"owner_pid": owner_pid}, run_id=context["run_id"])
+            return True
+
+
 def owner_attempt_note(conn, task_id, lost=None) -> str:
     """One clause naming why the owner says the attempt ended, or ``""``.
 
@@ -258,8 +296,15 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
     if not note:
         return
     dead.event_payload["attempt_note"] = note
+    marker = _latest_run_event(conn, task_id, "gateway_stop")
+    receipt = _owner_receipt(conn, task_id) if marker else None
+    interrupted_gateway_stop = bool(
+        receipt and marker.get("owner_pid") == receipt.get("pid")
+        and dead.kind == "nonzero_exit" and dead.code == 130
+        and owner_interrupted_by_restart(conn, task_id)
+    )
     if (
-        bool(lost)
+        (bool(lost) or interrupted_gateway_stop)
         and not dead.terminal_provider
         and not dead.rate_limited
         and owner_interrupted_by_restart(conn, task_id)

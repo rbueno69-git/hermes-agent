@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import logging
+import os
 from pathlib import Path
 import threading
 import uuid
@@ -342,6 +343,15 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
     for worker in list(workers.values()):
         if worker.closed.is_set() or (getattr(worker, 'stop', None) is not None and worker.stop.is_set()):
             continue
+        context = getattr(worker, 'kanban_context', None)
+        if reason and context:
+            # This loop owns the first Stop latch. Mark only the worker this
+            # shutdown actually signals; a user's earlier Stop was skipped above.
+            from hermes_cli.kanban_owner_recovery import mark_gateway_stop
+            try:
+                mark_gateway_stop(context, owner_pid=os.getpid())
+            except Exception:
+                logger.exception('Could not mark managed Kanban gateway Stop; retry remains charged')
         worker.stop_cause = reason
         try:
             worker.control({'type': 'stop'})
@@ -381,7 +391,16 @@ def _stop_spawning_managed(authority, workers, reason):
         if sid in workers:
             continue
         stops = authority.pending_stops
-        if reason and stops.get(sid) != generation:
+        if stops.get(sid) == generation:
+            continue  # An earlier user Stop must not acquire a gateway cause.
+        if reason:
+            context_row = getattr(authority, '_managed_spawning_kanban', {}).get(sid)
+            if context_row and context_row[0] == generation:
+                from hermes_cli.kanban_owner_recovery import mark_gateway_stop
+                try:
+                    mark_gateway_stop(context_row[1], owner_pid=os.getpid())
+                except Exception:
+                    logger.exception('Could not mark spawning Kanban gateway Stop; retry remains charged')
             causes = getattr(authority, 'pending_stop_causes', None)
             if causes is None:
                 causes = authority.pending_stop_causes = {}

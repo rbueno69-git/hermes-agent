@@ -55,6 +55,56 @@ def _make_ctx():
     return ctx
 
 
+def test_managed_gateway_stop_marks_only_worker_not_previously_stopped(monkeypatch):
+    from types import SimpleNamespace
+    from gateway.run_runtime import stop_authority_turns
+    from hermes_cli import kanban_owner_recovery
+
+    marked = []
+    monkeypatch.setattr(kanban_owner_recovery, "mark_gateway_stop",
+                        lambda context, *, owner_pid: marked.append(context) or True)
+    class Worker:
+        closed = SimpleNamespace(is_set=lambda: False)
+        stop_cause = None
+        def __init__(self, stopped):
+            self.stop = SimpleNamespace(is_set=lambda: stopped)
+            self.kanban_context: dict | None = None
+        def control(self, frame):
+            marked.append(frame)
+    live, stopped = Worker(False), Worker(True)
+    live.kanban_context = {"task_id": "active"}
+    stopped.kanban_context = {"task_id": "user-stopped"}
+    authority = SimpleNamespace(
+        _managed_workers={"live": live, "stopped": stopped},
+        _managed_spawning={}, pending_stops={}, sessions={},
+    )
+    assert stop_authority_turns(authority, reason="gateway restart") == 1
+    assert marked == [live.kanban_context, {"type": "stop"}]
+    assert live.stop_cause == "gateway restart"
+    assert stopped.stop_cause is None
+
+
+def test_spawning_kanban_attempt_marked_before_gateway_latched_stop(monkeypatch):
+    from types import SimpleNamespace
+    from gateway.run_runtime import stop_authority_turns
+    from gateway.session_managed_worker import _mark_spawning
+    from hermes_cli import kanban_owner_recovery
+
+    marked = []
+    monkeypatch.setattr(kanban_owner_recovery, 'mark_gateway_stop',
+                        lambda context, *, owner_pid: marked.append(context) or True)
+    authority = SimpleNamespace(_managed_spawning={}, _managed_workers={}, pending_stops={}, sessions={})
+    ref = SimpleNamespace(session_id='pre-bootstrap')
+    context = {'task_id': 'pre-bootstrap', 'run_id': 7}
+    policy = SimpleNamespace(kanban_json=__import__('json').dumps(context))
+    _mark_spawning(authority, ref, {'generation': 5}, policy)
+    assert stop_authority_turns(authority, reason='gateway restart') == 1
+    assert marked == [context]
+    assert authority.pending_stops == {'pre-bootstrap': 5}
+    assert stop_authority_turns(authority, reason='gateway restart') == 0
+    assert marked == [context]
+
+
 @pytest.mark.asyncio
 async def test_post_interrupt_kill_runs_off_event_loop(monkeypatch):
     """kill_all must execute on a worker thread, not the loop thread (#116327)."""
