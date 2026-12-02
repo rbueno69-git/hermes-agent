@@ -142,6 +142,36 @@ def test_a_killed_managed_worker_is_disposed_of_within_one_tick(board):
     assert row["last_failure_error"]
 
 
+@pytest.mark.parametrize("prior,expected", [(1, "ready"), (4, "blocked")])
+def test_configured_five_failures_applies_to_managed_worker_crashes(board, prior, expected):
+    board.running("t_five", claim_expires_in=900, heartbeat_age=30,
+                  worker_lost="managed_worker_failed")
+    board.conn.execute("UPDATE tasks SET consecutive_failures=? WHERE id='t_five'", (prior,))
+    board.conn.commit()
+    board.tick(failure_limit=5)
+    row = board.state("t_five")
+    assert row["status"] == expected
+    assert row["consecutive_failures"] == prior + 1
+    assert bool(list(board.conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id='t_five' AND kind='gave_up'"
+    ))) == (expected == "blocked")
+
+
+def test_configured_five_failures_applies_to_timed_out_workers(board):
+    board.running("t_timeout", claim_expires_in=900, heartbeat_age=30, owner=False)
+    board.conn.execute(
+        "UPDATE tasks SET max_runtime_seconds=1, consecutive_failures=1 WHERE id='t_timeout'"
+    )
+    board.conn.commit()
+    kbd.enforce_max_runtime(board.conn, failure_limit=5)
+    row = board.state("t_timeout")
+    assert row["status"] == "ready"
+    assert row["consecutive_failures"] == 2
+    assert not list(board.conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id='t_timeout' AND kind='gave_up'"
+    ))
+
+
 def test_a_killed_managed_worker_blocks_the_card_at_the_failure_limit(board):
     """The breaker covers this class: one loss short of the limit, the next loss blocks.
 
