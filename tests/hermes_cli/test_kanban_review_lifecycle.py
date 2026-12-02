@@ -517,7 +517,7 @@ def test_retriable_failure_preserves_budget_metadata(kanban_home: Path) -> None:
 
         tripped = kb.create_task(conn, title="budget breaker", assignee="worker")
         assert kb.claim_task(conn, tripped) is not None
-        assert kbd._record_task_failure(
+        assert not kbd._record_task_failure(
             conn, tripped,
             error="Iteration budget exhausted (150/150) — task could not complete",
             outcome="timed_out", release_claim=True, end_run=True, failure_limit=1,
@@ -553,7 +553,7 @@ def test_active_pr_guard_resumes_only_after_typed_budget_exhaustion(
         # A later untyped terminal attempt supersedes the older continuation
         # receipt and restores fail-closed duplicate-PR protection.
         assert kb.claim_task(conn, resumable) is not None
-        assert kbd._record_task_failure(
+        assert not kbd._record_task_failure(
             conn, resumable, error="worker exceeded max runtime",
             outcome="timed_out", release_claim=True, end_run=True,
         )
