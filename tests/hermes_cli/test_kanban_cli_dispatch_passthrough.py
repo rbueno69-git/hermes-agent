@@ -96,3 +96,20 @@ def test_cli_max_flag_overrides_config_max_spawn(isolated_kanban_home, monkeypat
     )
 
 
+@pytest.mark.parametrize("explicit,expected", [(None, 5), (7, 7)])
+def test_cli_dispatch_uses_configured_failure_limit_unless_explicit(
+    isolated_kanban_home, monkeypatch, explicit, expected,
+):
+    from hermes_cli import kanban as kb_cli
+    from hermes_cli import kanban_db, kanban_db_dispatch as kbd
+
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"kanban": {"failure_limit": 5}})
+    captured = {}
+    monkeypatch.setattr(
+        kbd, "dispatch_once",
+        lambda conn, **kw: (captured.update(kw), kanban_db.DispatchResult())[1],
+    )
+    kb_cli._cmd_dispatch(argparse.Namespace(dry_run=True, max=None, failure_limit=explicit, json=False))
+    assert captured["failure_limit"] == expected
+
+
