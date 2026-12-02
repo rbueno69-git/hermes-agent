@@ -26,6 +26,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_owner_recovery
+from gateway.session_managed_worker import _record_lost_attempt
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_admission, seed_session
 
@@ -574,7 +575,6 @@ async def test_the_owner_records_the_loss_on_the_board_and_one_tick_disposes_of_
     records nothing; a real loss leaves one worker_lost event that the next tick books."""
     import asyncio
     from types import SimpleNamespace
-    from gateway.session_managed_worker import _record_lost_attempt
     run_id = board.running("t_owner", claim_expires_in=900, heartbeat_age=30)
     policy = _owner_policy(board, "t_owner", run_id)
     authority = SimpleNamespace()
