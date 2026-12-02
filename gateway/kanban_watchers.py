@@ -102,6 +102,15 @@ class GatewayKanbanWatchersMixin:
 
         while self._running:
             try:
+                # The committed event log is the outbox. This scan is independent
+                # of chat subscriptions and survives worker/Gateway restarts.
+                from gateway.kanban_block_wake import wake_boards
+                woke = await _to_thread_process_service(wake_boards)
+                if woke:
+                    logger.info("kanban block wake: triggered %d committed event(s)", len(woke))
+            except Exception:
+                logger.exception("kanban block wake: replay pending on next notifier tick")
+            try:
                 _gc_due = time.monotonic() >= _gc_next_at
                 _retention = 30
                 if _gc_due:
