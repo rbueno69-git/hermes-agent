@@ -163,3 +163,28 @@ async def test_native_gate_never_falls_back_to_another_topic(monkeypatch):
         await adapter._send_message_with_thread_fallback(
             strict_thread=True, chat_id="42", message_thread_id=17, text="Approve?")
     bot.send_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_native_telegram_callback_projects_to_durable_gate_not_github(monkeypatch):
+    from hermes_cli import config
+    from plugins.platforms.telegram import adapter as telegram
+
+    monkeypatch.setattr(config, "load_config", lambda: {"kanban": {"native_gates_enabled": True}})
+    projected = []
+    monkeypatch.setattr(publisher, "resolve_telegram_callback", lambda *a, **kw: projected.append((a, kw)) or "t_1234abcd")
+    reply = AsyncMock()
+    monkeypatch.setattr(telegram, "answer_callback", reply)
+    adapter = object.__new__(TelegramAdapter)
+    adapter._callback_authorized = AsyncMock(return_value=True)
+    adapter.approval_destination_identity = lambda _clarify_id: "telegram-bot:9"
+    query = SimpleNamespace(from_user=SimpleNamespace(id=7), message=SimpleNamespace(message_id=88))
+
+    await adapter._handle_clarify_callback(query, "cl:kg-" + "a" * 24 + ":0",
+                                           {"chat_id": "42", "thread_id": 3})
+
+    assert projected == [(("kg-" + "a" * 24, 0), {
+        "user_id": "7", "chat_id": "42", "thread_id": "3", "message_id": "88",
+        "destination_id": "telegram-bot:9",
+    })]
+    reply.assert_awaited_once_with(query, "Continuation t_1234abcd")
