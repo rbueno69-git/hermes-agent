@@ -30,6 +30,76 @@ def linked_gate(parent):
     return Gate(**{**gate(parent).__dict__, "item_key": "org/repo#21"})
 
 
+def test_incident_loop_approval_resumes_canonical_task_once(board):
+    db, parent, _ = board
+    g = Gate(**{**gate(parent).__dict__, "scope": "incident-loop:resume"})
+    store = GateStore(db, owner="gateway")
+    store.submit(g, now=1000)
+    assert store.claim(g.key(), now=1001)
+    assert store.delivery(g.key(), success=True, now=1002, message_id="88", bound=True,
+                          destination_id=g.destination_id) == "active"
+    args = dict(user_id=g.user_id, chat_id=g.chat_id, message_id="88",
+                destination_id=g.destination_id)
+    with connect(db) as conn:
+        before = conn.execute("SELECT count(*) FROM tasks").fetchone()[0]
+    assert store.resolve(g.key(), 0, now=1003, **args) == parent
+    restarted = GateStore(db, owner="restarted")
+    assert restarted.resolve(g.key(), 0, now=1004, **args) == parent
+    assert restarted.resolve(g.key(), 1, now=1004, **args) is None
+    with connect(db) as conn:
+        assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == before
+        task = kb.get_task(conn, parent)
+        assert task is not None
+        assert task.assignee == g.executor and task.status == "ready"
+        assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='unblocked'",
+                            (parent,)).fetchone()[0] == 1
+    decision = restarted.get(g.key())
+    assert decision is not None and decision["continuation_task_id"] == parent
+
+
+def test_incident_loop_decline_never_resumes_or_creates_executor(board):
+    db, parent, _ = board
+    g = Gate(**{**gate(parent).__dict__, "scope": "incident-loop:resume"})
+    store = GateStore(db, owner="gateway")
+    store.submit(g, now=1000)
+    assert store.claim(g.key(), now=1001)
+    store.delivery(g.key(), success=True, now=1002, message_id="88", bound=True,
+                   destination_id=g.destination_id)
+    args = dict(user_id=g.user_id, chat_id=g.chat_id, message_id="88",
+                destination_id=g.destination_id)
+    with connect(db) as conn:
+        before = conn.execute("SELECT count(*) FROM tasks").fetchone()[0]
+    assert store.resolve(g.key(), 1, now=1003, **args) is None
+    assert store.resolve(g.key(), 1, now=1004, **args) is None
+    assert store.resolve(g.key(), 0, now=1004, **args) is None
+    with connect(db) as conn:
+        assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == before
+        task = kb.get_task(conn, parent)
+        assert task is not None and task.status == "blocked"
+
+
+def test_incident_loop_rejects_wrong_identity_and_changed_assignee(board):
+    db, parent, _ = board
+    g = Gate(**{**gate(parent).__dict__, "scope": "incident-loop"})
+    store = GateStore(db, owner="gateway")
+    store.submit(g, now=1000)
+    assert store.claim(g.key(), now=1001)
+    store.delivery(g.key(), success=True, now=1002, message_id="88", bound=True,
+                   destination_id=g.destination_id)
+    args = dict(user_id=g.user_id, chat_id=g.chat_id, message_id="88",
+                destination_id=g.destination_id)
+    with connect(db) as conn:
+        before = conn.execute("SELECT count(*) FROM tasks").fetchone()[0]
+    assert store.resolve(g.key(), 0, now=1003, **{**args, "user_id": "other"}) is None
+    with connect(db) as conn:
+        conn.execute("UPDATE tasks SET assignee='other' WHERE id=?", (parent,))
+    assert store.resolve(g.key(), 0, now=1003, **args) is None
+    with connect(db) as conn:
+        task = kb.get_task(conn, parent)
+        assert task is not None and task.status == "blocked"
+        assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == before
+
+
 def test_parent_todo_behind_blocked_child_and_typed_gate_survives_restart(board):
     db, parent, child = board
     store = GateStore(db, owner="gateway-1")

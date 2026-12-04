@@ -122,6 +122,27 @@ async def test_callback_reopens_board_and_claims_single_executor(pending, monkey
 
 
 @pytest.mark.asyncio
+async def test_incident_loop_callback_admits_only_canonical_executor(pending, monkeypatch):
+    store, original = pending
+    g = Gate(**{**original.__dict__, "scope": "incident-loop:resume"})
+    store.submit(g)
+    monkeypatch.setattr(publisher, "gate_boards", lambda: [("default", store.path)])
+    assert await publish_pending(store, Adapter()) == ["active", "active"]
+    callback = "kg-" + g.key()[:24]
+    args = dict(user_id=g.user_id, chat_id=g.chat_id, message_id="88",
+                destination_id=g.destination_id)
+    with connect(store.path) as db:
+        before = db.execute("SELECT count(*) FROM tasks").fetchone()[0]
+    assert publisher.resolve_telegram_callback(callback, 0, **args) == g.task_id
+    assert publisher.resolve_telegram_callback(callback, 0, **args) == g.task_id
+    with connect(store.path) as db:
+        assert db.execute("SELECT count(*) FROM tasks").fetchone()[0] == before
+        claimed = kb.claim_task(db, g.task_id, claimer="first", expect_assignee=g.executor)
+        assert claimed is not None and claimed.id == g.task_id
+        assert kb.claim_task(db, g.task_id, claimer="second", expect_assignee=g.executor) is None
+
+
+@pytest.mark.asyncio
 async def test_restart_recovers_interrupted_send_as_operator_pending(pending):
     store, g = pending
     assert store.claim(g.key(), now=1000)

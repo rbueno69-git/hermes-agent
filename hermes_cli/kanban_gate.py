@@ -234,7 +234,8 @@ class GateStore:
                 (gate.user_id, gate.chat_id, gate.thread_id, row["message_id"], gate.destination_id)):
                 return None
             if row["state"] == "decided":
-                return str(row["continuation_task_id"]) if row["decided_index"] == choice else None
+                return (str(row["continuation_task_id"])
+                        if row["decided_index"] == choice and row["continuation_task_id"] else None)
             if row["state"] != "active":
                 return None
             task = kb.get_task(db, gate.task_id)
@@ -246,13 +247,21 @@ class GateStore:
             # A denial is recorded but does not authorize execution.
             continuation = None
             if choice == 0:
-                continuation = kb.create_task(
-                    db, title=f"Continue gate {gate.scope} for {gate.task_id}",
-                    body=f"Authorized typed gate {key} for {gate.task_id}; scope {gate.scope}. "
-                         f"Reconcile original task and live item before executing. Decision: {gate.choices[choice]}",
-                    assignee=gate.executor, created_by="kanban-gate", creator_task_id=gate.task_id,
-                    idempotency_key="kanban-gate:" + key, workspace_kind="scratch", board=gate.board)
-                assert kb.get_task(db, continuation) is not None
+                if gate.scope == "incident-loop" or gate.scope.startswith("incident-loop:"):
+                    # Decision and admission commit together: replay cannot unblock
+                    # again or create a second executor for the canonical task.
+                    if not kb.unblock_task(db, gate.task_id, allow_nested=True):
+                        raise RuntimeError("canonical gate task could not be resumed")
+                    continuation = gate.task_id
+                else:
+                    # Other gate consumers retain their child-continuation contract.
+                    continuation = kb.create_task(
+                        db, title=f"Continue gate {gate.scope} for {gate.task_id}",
+                        body=f"Authorized typed gate {key} for {gate.task_id}; scope {gate.scope}. "
+                             f"Reconcile original task and live item before executing. Decision: {gate.choices[choice]}",
+                        assignee=gate.executor, created_by="kanban-gate", creator_task_id=gate.task_id,
+                        idempotency_key="kanban-gate:" + key, workspace_kind="scratch", board=gate.board)
+                    assert kb.get_task(db, continuation) is not None
             db.execute("UPDATE kanban_gate_outbox SET state='decided',decided_index=?,continuation_task_id=?,"
                        "callback_bound=0,updated_at=? WHERE gate_key=?", (choice, continuation, now, key))
             return continuation
