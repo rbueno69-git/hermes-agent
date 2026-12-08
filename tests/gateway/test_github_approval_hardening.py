@@ -559,6 +559,11 @@ async def test_v2_approval_card_binds_bounded_contract_details(tmp_path, monkeyp
         "binding_status": "pending",
     }
 
+    from gateway import github_approval_reconciler as reconciler
+    from gateway.github_approval_reconciler import LiveContract
+    monkeypatch.setattr(reconciler, "IntakeScriptLiveReader", lambda **_kwargs: lambda _key:
+        LiveContract(payload["item_key"], "open", payload["head_sha"],
+                     payload["digest"], True, kind="issue"))
     response = await adapter._handle_github_approval_contract(
         {
             "deliver": "telegram",
@@ -568,8 +573,12 @@ async def test_v2_approval_card_binds_bounded_contract_details(tmp_path, monkeyp
         },
         payload, "issues", "route", None, "delivery-v2")
 
-    assert response.status == 400
-    assert broker.observe(proposal()) is None
+    assert response.status == 202
+    persisted = broker.observe(proposal())
+    assert persisted["state"] == "pending_notification"
+    assert "x" * 5000 in persisted["question"]
+    assert "y" * 5000 in persisted["question"]
+    assert "z" * 5000 in persisted["question"]
     assert target.sent == []
 
 

@@ -3899,13 +3899,65 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         return await self._send_prompt(
             "send_slash_confirm", chat_id, metadata, build, thread_id=self._metadata_thread_id(metadata), reply_to_mode=self._reply_to_mode)
 
+    @staticmethod
+    def _approval_authority_parts(question: str, binding: str) -> list[str]:
+        """Split escaped authority on codepoint boundaries, retaining every original character."""
+        # Reserve a fixed-size header even for the longest (64/64) marker.
+        prefix_budget = utf16_len(f"GitHub authority {binding} (64/64)\n")
+        budget = 4096 - prefix_budget
+        parts: list[str] = []
+        start = 0
+        units = 0
+        for index, char in enumerate(question):
+            width = utf16_len(_html.escape(char))
+            if units + width > budget:
+                parts.append(question[start:index])
+                start, units = index, 0
+            units += width
+        parts.append(question[start:])
+        if len(parts) > 64:
+            raise ValueError("approval authority exceeds multipart Telegram budget")
+        return parts
+
     async def send_clarify(
         self, chat_id: str, question: str, choices: Optional[list], clarify_id: str, session_key: str,
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
-        """Render a clarify prompt: numbered buttons per choice plus "✏️ Other (type answer)" (flips to
-        text-capture mode); without choices, plain question and the gateway text-intercept captures."""
+        """Render choices only after complete approval authority has reached Telegram."""
+        is_approval = bool((metadata or {}).get("is_approval_prompt"))
+        display_question = question
+        if is_approval and utf16_len(_html.escape(
+                f"❓ {question}\n\n" + "\n".join(f"{i + 1}. {c!s}" for i, c in enumerate(choices or [])))) > (
+                    self.MAX_MESSAGE_LENGTH - self._APPROVAL_RESOLUTION_RESERVE - 3):
+            binding = hashlib.sha256(question.encode("utf-8")).hexdigest()
+            try:
+                parts = self._approval_authority_parts(question, binding[:16])
+            except ValueError as exc:
+                return SendResult(success=False, error=str(exc))
+            last_id = None
+            for index, part in enumerate(parts, 1):
+                text = f"GitHub authority {binding[:16]} ({index}/{len(parts)})\n{part}"
+                result = await self._send_prompt(
+                    "send_approval_authority", chat_id, metadata,
+                    lambda text=text: (_html.escape(text), None, None),
+                    parse_mode=ParseMode.HTML, thread_id=self._metadata_thread_id(metadata))
+                if not result.success or result.message_id is None:
+                    return result if not result.success else SendResult(
+                        success=False, error="approval authority delivery lacked message identity")
+                last_id = result.message_id
+            display_question = (
+                f"Approve GitHub execution? Complete authority in {len(parts)} preceding "
+                f"messages (last message #{last_id}; binding {binding[:16]}).\n"
+                f"Authority SHA256: {binding}\n"
+                + "\n".join(question.splitlines()[1:4]))
+            # Never pass this through the generic approval clipping path.
+            card_text = f"❓ {display_question}\n\n" + "\n".join(
+                f"{i + 1}. {c!s}" for i, c in enumerate(choices or []))
+            if utf16_len(_html.escape(card_text)) > (
+                    self.MAX_MESSAGE_LENGTH - self._APPROVAL_RESOLUTION_RESERVE - 3):
+                return SendResult(success=False, error="approval binding too long for compact Telegram card")
+
         def build():
-            raw_text = f"❓ {question}"
+            raw_text = f"❓ {display_question}"
             keyboard = None
             if choices:
                 # Full option text in the body (mobile truncates button labels); buttons keep numeric labels.

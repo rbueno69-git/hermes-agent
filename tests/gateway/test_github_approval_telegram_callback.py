@@ -1,3 +1,4 @@
+import html
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -32,11 +33,13 @@ def mock_live_approval(monkeypatch, proposal):
                      proposal.contract_digest_sha256, True))
 
 
-def test_long_negative_limits_fail_closed_before_creating_a_card(tmp_path):
+def test_long_negative_limits_remain_in_complete_question(tmp_path):
     proposal = ApprovalProposal("owner/repo#498", "a" * 40, "b" * 64)
     limits = {"contract": "x" * 4200 + " NEVER_DELETE_PRODUCTION"}
-    with pytest.raises(ValueError, match="authority.*too long"):
-        _github_approval_question({"risk": "high", "scope": ["bounded"], "limits": limits}, proposal)
+    question = _github_approval_question(
+        {"risk": "high", "scope": ["bounded"], "limits": limits}, proposal)
+    assert "NEVER_DELETE_PRODUCTION" in question
+    assert json.dumps(limits, sort_keys=True, separators=(",", ":")) in question
     assert not (tmp_path / "approvals.db").exists()
 
 
@@ -259,18 +262,21 @@ async def test_approval_prompt_reserves_space_for_resolution_suffix(monkeypatch)
     adapter._clarify_state = {}
     adapter._approval_clarify_state = {}
     monkeypatch.setattr(adapter, "_metadata_thread_id", lambda metadata: None)
-    captured = {}
+    captured = []
 
     async def fake_send_prompt(_operation, _chat_id, _metadata, build, **_kwargs):
-        text, _keyboard, _remember = build()
-        captured["text"] = text
-        return SendResult(success=True, message_id="501")
+        text, keyboard, _remember = build()
+        captured.append((text, keyboard))
+        return SendResult(success=True, message_id=str(len(captured)))
 
     monkeypatch.setattr(adapter, "_send_prompt", fake_send_prompt)
-    await adapter.send_clarify(
+    result = await adapter.send_clarify(
         "42", "&" * 5000, ["Approve", "Do not approve"], "gha-test", "session",
         {"is_approval_prompt": True})
 
-    assert captured["text"].endswith("...")
-    assert utf16_len(captured["text"]) <= (
+    assert result.success
+    assert len(captured) > 2
+    assert "".join(html.unescape(text).split("\n", 1)[1] for text, _ in captured[:-1]) == "&" * 5000
+    assert all(utf16_len(text) <= adapter.MAX_MESSAGE_LENGTH for text, _ in captured)
+    assert utf16_len(captured[-1][0]) <= (
         adapter.MAX_MESSAGE_LENGTH - adapter._APPROVAL_RESOLUTION_RESERVE)

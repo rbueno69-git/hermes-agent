@@ -100,9 +100,7 @@ def _explicit_merge_review_requested(body: Any) -> bool:
 
 
 def _github_approval_question(payload: dict, proposal: Any) -> str:
-    """Render complete authority or refuse to issue a truncated Telegram card."""
-    import html
-    from gateway.platforms.base import utf16_len
+    """Render complete authority; Telegram publishes long contracts in linked parts."""
 
     def clean(value: Any, *, structured: bool = False) -> str:
         text = (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -118,10 +116,6 @@ def _github_approval_question(payload: dict, proposal: Any) -> str:
         f"Scope: {clean(payload['scope'], structured=True)}\n"
         f"Limits: {clean(payload['limits'], structured=True)}"
     )
-    # Telegram's native approval prompt reserves 512 UTF-16 units for its resolution.
-    # Do not let the adapter's generic clipping silently discard a negative limit.
-    if utf16_len(html.escape(question)) > 4096 - 512 - 3:
-        raise ValueError("approval authority too long for one Telegram card")
     return question
 
 
