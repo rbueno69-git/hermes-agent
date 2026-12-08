@@ -174,6 +174,21 @@ async def test_foreground_tick_without_subscription_publishes_and_recovers(pendi
 
 
 @pytest.mark.asyncio
+async def test_foreground_tick_accepts_real_adapter_property_contract(pending, monkeypatch):
+    store, g = pending
+    monkeypatch.setattr(publisher, "gate_boards", lambda: [("default", store.path)])
+
+    class RealShapeAdapter(Adapter):
+        name = "Telegram"
+        is_connected = True
+
+    adapter = RealShapeAdapter()
+    await publisher.publish_gate_tick(SimpleNamespace(adapters={"telegram": adapter}))
+    assert len(adapter.sent) == 1
+    assert store.get(g.key())["state"] == "active"
+
+
+@pytest.mark.asyncio
 async def test_native_gate_never_falls_back_to_another_topic(monkeypatch):
     bot = SimpleNamespace(send_message=AsyncMock(side_effect=RuntimeError("topic not found")))
     adapter = object.__new__(TelegramAdapter)

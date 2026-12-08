@@ -49,7 +49,10 @@ async def publish_gate_tick(runner: Any) -> None:
         # require their own runtime scope; do not borrow launch credentials for them.
         adapters = list(getattr(runner, "adapters", {}).values())
         for adapter in adapters:
-            if getattr(adapter, "name", "") != "telegram" or not adapter.is_connected():
+            connected = getattr(adapter, "is_connected", False)
+            if str(getattr(adapter, "name", "")).lower() != "telegram" or not (
+                connected() if callable(connected) else connected
+            ):
                 continue
             destination = adapter.approval_destination_identity()
             if not destination:
