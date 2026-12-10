@@ -646,6 +646,61 @@ def _git_abs_path(path: Path, flag: str) -> Optional[Path]:
     return Path(out).expanduser().resolve(strict=False) if out else None
 
 
+def _uncommitted_hermes_worktree(workspace: Path, source_root: str) -> bool:
+    """Only a linked worktree of this running Hermes source needs its own PM selection."""
+    if (not _is_linked_worktree_checkout(workspace)
+            or _git_common_dir(workspace) != _git_common_dir(Path(source_root))):
+        return False
+    from pm.environments import committed_venv
+    try:
+        return committed_venv(workspace) is None
+    except RuntimeError:
+        return True
+
+
+def _route_invalid_bootstrap_workspace(conn: sqlite3.Connection, task_id: str,
+                                       workspace: Path, source_root: str) -> bool:
+    """Move the SAME unstarted card to managed scratch; never create a successor."""
+    if not _uncommitted_hermes_worktree(workspace, source_root):
+        return False
+    reason = (f"workspace: Hermes source worktree {workspace} has no committed dependency "
+              "environment; worker bootstrap refused before claim. ")
+    with _kb.write_txn(conn):
+        updated = conn.execute(
+            "UPDATE tasks SET workspace_kind='scratch', workspace_path=NULL, branch_name=NULL, "
+            "last_failure_error=? WHERE id=? AND status IN ('ready', 'review') "
+            "AND claim_lock IS NULL AND project_id IS NULL",
+            ((reason + "Routed to managed scratch; prepare source edits in a separate worktree, not the worker CWD.")[:500], task_id),
+        )
+        if updated.rowcount:
+            _kb._append_event(conn, task_id, "workspace_routed", {"reason": reason, "destination": "scratch"})
+            return True
+        blocked = conn.execute(
+            "UPDATE tasks SET status='blocked', last_failure_error=? "
+            "WHERE id=? AND status IN ('ready', 'review') "
+            "AND claim_lock IS NULL AND project_id IS NOT NULL",
+            ((reason + "Project-linked workspace cannot be rerouted automatically; supply a committed environment or re-create as scratch.")[:500], task_id),
+        )
+        if blocked.rowcount:
+            _kb._append_event(conn, task_id, "workspace_blocked", {"reason": reason})
+            return True
+    return False
+
+
+def preflight_worktree(conn: sqlite3.Connection, row: sqlite3.Row, task_id: str,
+                       *, dry_run: bool, board: Optional[str], source_root: str) -> bool:
+    if dry_run or row["workspace_kind"] != "worktree":
+        return False
+    try:
+        task = _kb.get_task(conn, task_id)
+        candidate, _ = _resolve_worktree_workspace(task, board=board) if task else (None, None)
+    except (OSError, RuntimeError, ValueError) as exc:
+        # The normal claimed-workspace path reports resolver errors with retry accounting.
+        _kb._log.warning("Kanban worktree preflight deferred for %s: %s", task_id, exc)
+        return False
+    return candidate is not None and _route_invalid_bootstrap_workspace(conn, task_id, candidate, source_root)
+
+
 def _git_common_dir(path: Path) -> Optional[Path]:
     return _git_abs_path(path, "--git-common-dir")
 

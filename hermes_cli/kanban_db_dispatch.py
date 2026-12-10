@@ -89,17 +89,11 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
 
 @dataclass
 class DispatchResult:
-    """Outcome of a single ``dispatch`` pass.
+    """One dispatcher pass: reclamation, promotion and spawning telemetry.
 
-    ``kanban.default_assignee`` applied this tick before spawning (#27145). Surfaces the auto-assignment to
-    telemetry / CLI / dashboard so the operator can see when the dispatcher is acting on the fallback rule
-    ``kanban.max_in_progress_per_profile`` (#21582). Each entry is ``(task_id, assignee,
-    current_running_count)``. NOT an operator-actionable failure — the task will be picked up on a
-    subsequent tick when the assignee has capacity. Separate bucket so telemetry / dashboards can show "this
-    profile is busy" vs
-    the board's dispatch lock (issue #35240). A losing dispatcher does no DB writes this tick — the lock
-    holder is making progress on the same board. This is the steady-state signal that a single-writer guard
-    is
+    Per-profile capacity deferrals are not errors: a subsequent tick can spawn
+    them. A losing dispatch lock also does no writes; another dispatcher owns
+    that board's tick.
     """
 
     reclaimed: int = 0
@@ -2383,63 +2377,6 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
-def _uncommitted_hermes_worktree(workspace: Path) -> bool:
-    """Only a linked worktree of this running Hermes source needs its own PM selection."""
-    from hermes_cli import kanban_db_workspace as workspace_ops
-
-    source = Path(project_root_str())
-    if (not workspace_ops._is_linked_worktree_checkout(workspace)
-            or workspace_ops._git_common_dir(workspace) != workspace_ops._git_common_dir(source)):
-        return False
-    from pm.environments import committed_venv
-    try:
-        return committed_venv(workspace) is None
-    except RuntimeError:
-        return True
-
-
-def _route_invalid_bootstrap_workspace(conn: sqlite3.Connection, task_id: str, workspace: Path) -> bool:
-    """Move the SAME unstarted card to managed scratch; never create a successor."""
-    if not _uncommitted_hermes_worktree(workspace):
-        return False
-    reason = (f"workspace: Hermes source worktree {workspace} has no committed dependency "
-              "environment; worker bootstrap refused before claim. ")
-    with _kb.write_txn(conn):
-        updated = conn.execute(
-            "UPDATE tasks SET workspace_kind='scratch', workspace_path=NULL, branch_name=NULL, "
-            "last_failure_error=? WHERE id=? AND status IN ('ready', 'review') "
-            "AND claim_lock IS NULL AND project_id IS NULL",
-            ((reason + "Routed to managed scratch; prepare source edits in a separate worktree, not the worker CWD.")[:500], task_id),
-        )
-        if updated.rowcount:
-            _kb._append_event(conn, task_id, "workspace_routed", {"reason": reason, "destination": "scratch"})
-            return True
-        blocked = conn.execute(
-            "UPDATE tasks SET status='blocked', last_failure_error=? "
-            "WHERE id=? AND status IN ('ready', 'review') "
-            "AND claim_lock IS NULL AND project_id IS NOT NULL",
-            ((reason + "Project-linked workspace cannot be rerouted automatically; supply a committed environment or re-create as scratch.")[:500], task_id),
-        )
-        if blocked.rowcount:
-            _kb._append_event(conn, task_id, "workspace_blocked", {"reason": reason})
-            return True
-    return False
-
-
-def _preflight_worktree(conn: sqlite3.Connection, row: sqlite3.Row, task_id: str,
-                        *, dry_run: bool, board: Optional[str]) -> bool:
-    if dry_run or row["workspace_kind"] != "worktree":
-        return False
-    try:
-        task = _kb.get_task(conn, task_id)
-        candidate, _ = _kbw._resolve_worktree_workspace(task, board=board) if task else (None, None)
-    except (OSError, RuntimeError, ValueError) as exc:
-        # The normal claimed-workspace path reports resolver errors with retry accounting.
-        _kb._log.warning("Kanban worktree preflight deferred for %s: %s", task_id, exc)
-        return False
-    return candidate is not None and _route_invalid_bootstrap_workspace(conn, task_id, candidate)
-
-
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2504,7 +2441,8 @@ def _dispatch_lane_task(
         return False
 
     # Refuse an invalid source checkout before a claim creates a run/retry.
-    if _preflight_worktree(conn, row, task_id, dry_run=dry_run, board=board):
+    if _kbw.preflight_worktree(conn, row, task_id, dry_run=dry_run, board=board,
+                               source_root=project_root_str()):
         return False
 
     def _count_spawn(name: str) -> None:
