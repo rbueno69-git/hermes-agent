@@ -847,6 +847,17 @@ def _handle_block(args: dict, **kw) -> str:
         # worker cannot resolve itself; `capability` and `transient` (or an unset kind) route back through
         # kanban_complete, which the judge now gates.
         task = kb.get_task(conn, tid)
+        decision = args.get("decision")
+        _check(decision is None or kind == "needs_input",
+               "typed decision requires kind='needs_input'")
+        gate = live_item = ledger = None
+        if decision is not None:
+            from hermes_cli.kanban_gate_producer import prepare_block_decision
+            from hermes_cli import kanban_db as board_db
+            _check(task is not None, f"task {tid} not found")
+            gate, live_item, ledger = prepare_block_decision(
+                conn, task=task, board=board_db.get_current_board() if args.get("board") is None
+                else args["board"], decision=decision)
         _check(not (task and task.goal_mode and kind not in _GOAL_MODE_BLOCK_ALLOWED_KINDS),
                f"goal_mode tasks can only block with kind in "
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
@@ -856,6 +867,18 @@ def _handle_block(args: dict, **kw) -> str:
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
         landed_kind = kb.get_task(conn, tid).block_kind
         extra: dict = {"block_kind": landed_kind}
+        if gate is not None:
+            from hermes_cli.kanban_gate_producer import produce_gate
+            from pathlib import Path
+            board_path = Path(conn.execute("PRAGMA database_list").fetchone()[2])
+            try:
+                state = produce_gate(board_path, gate, live_item=live_item, issue_ledger=ledger)
+            except Exception as exc:
+                kb.add_comment(conn, tid, "kanban-gate",
+                               f"typed gate producer failed: {type(exc).__name__}; operator reconciliation required")
+                raise
+            extra.update(gate_key=gate.key(), gate_state=state,
+                         delivery="pending; only message_id and callback binding prove delivery")
         if kind == "dependency" and landed_kind != kind:
             # block_task re-kinds a dependency wait that no open parent can satisfy.
             extra["requested_kind"] = kind

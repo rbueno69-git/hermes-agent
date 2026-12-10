@@ -1358,7 +1358,7 @@ def _cmd_gate_submit(args: argparse.Namespace) -> int:
     from hermes_cli.kanban_gate import Gate
     from hermes_cli.kanban_gate_producer import produce_gate
 
-    payload = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    payload = json.loads(Path(args.manifest).read_text(encoding="utf-8-sig"))
     if not isinstance(payload, dict) or set(payload) != {"gate", "live_item"}:
         raise ValueError("gate manifest must contain exactly gate and live_item")
     raw = payload["gate"]

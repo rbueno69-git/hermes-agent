@@ -3,9 +3,49 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 from hermes_cli.kanban_db_connect import connect
 from hermes_cli.kanban_gate import Gate, GateStore
+
+
+def prepare_block_decision(conn, *, task, board: str, decision: dict) -> tuple[Gate, dict | None, Path | None]:
+    """Resolve one authenticated task subscription; reject ambiguity before blocking."""
+    if not isinstance(decision, dict):
+        raise ValueError("decision must be a typed object")
+    required = {"question", "scope", "destination_id", "expires_at"}
+    optional = {"item_key", "head_sha", "digest", "live_item", "issue_ledger"}
+    if not required <= decision.keys() or decision.keys() - required - optional:
+        raise ValueError("invalid typed decision fields")
+    if not decision["scope"].startswith("incident-loop:") and decision["scope"] != "incident-loop":
+        raise ValueError("block decision requires incident-loop scope for same-task continuation")
+    rows = conn.execute(
+        "SELECT chat_id,thread_id,user_id FROM kanban_notify_subs WHERE task_id=? "
+        "AND platform='telegram' AND COALESCE(notifier_profile,'default')='default' "
+        "AND user_id IS NOT NULL AND TRIM(user_id)!=''", (task.id,),
+    ).fetchall()
+    if len(rows) != 1:
+        raise ValueError("exactly one authenticated Telegram task subscription required")
+    row = rows[0]
+    gate = Gate(task_id=task.id, question=decision["question"], choices=("Approve", "Decline"),
+                chat_id=row["chat_id"], thread_id=row["thread_id"] or None,
+                user_id=row["user_id"], destination_id=decision["destination_id"],
+                executor=task.assignee, expires_at=decision["expires_at"], scope=decision["scope"],
+                board=board, item_key=decision.get("item_key"), head_sha=decision.get("head_sha"),
+                digest=decision.get("digest"))
+    gate.key()
+    if gate.expires_at <= time.time():
+        raise ValueError("expired gate")
+    live_item = decision.get("live_item")
+    ledger = Path(decision["issue_ledger"]) if decision.get("issue_ledger") else None
+    if gate.item_key:
+        if not isinstance(live_item, dict) or ledger is None:
+            raise ValueError("linked gate needs live item and issue ledger")
+        GateStore.check_authority(gate, live_item=live_item, issue_ledger=ledger)
+    elif live_item is not None or ledger is not None or gate.head_sha or gate.digest:
+        raise ValueError("GitHub material requires a linked item")
+    return gate, live_item, ledger
+
 
 
 def produce_gate(board_path: Path, gate: Gate, *, live_item: dict | None = None,

@@ -185,6 +185,26 @@ KANBAN_BLOCK_SCHEMA = _schema(
                 "two sentences. Don't paste the whole conversation; the "
                 "human has the board and can ask follow-ups via comments."
         )),
+        "decision": {
+            "type": "object",
+            "description": ("Explicit native Approve/Decline request, only with kind=needs_input. "
+                            "Never derive decision authority from reason; external predicates "
+                            "already authorized do not require a new decision. An exact authenticated "
+                            "Telegram task subscription is required; absence leaves the task unblocked."),
+            "properties": {
+                "question": _prop("string", "Exact decision shown to the recipient."),
+                "scope": _prop("string", "Use incident-loop:<specific-purpose> for same-task resume."),
+                "destination_id": _prop("string", "Exact connected Telegram bot destination identity."),
+                "expires_at": {"type": "number", "description": "Absolute Unix expiry timestamp."},
+                "item_key": _prop("string", "Optional GitHub owner/repo#number; requires exact ledger preflight."),
+                "head_sha": _prop("string", "Exact GitHub head SHA when linked."),
+                "digest": _prop("string", "Exact contract SHA-256 when linked."),
+                "live_item": {"type": "object", "description": "Exact live item identity/head/digest when linked."},
+                "issue_ledger": _prop("string", "Local approval ledger path for linked GitHub gate."),
+            },
+            "required": ["question", "scope", "destination_id", "expires_at"],
+            "additionalProperties": False,
+        },
         "kind": {
             "type": "string",
             "enum": ["dependency", "needs_input", "capability", "transient"],

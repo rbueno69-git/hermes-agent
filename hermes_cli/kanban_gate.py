@@ -116,6 +116,12 @@ class GateStore:
     def submit_checked(self, gate: Gate, *, live_item: dict, issue_ledger: Path,
                        now: float | None = None) -> str:
         """Producer preflight: issue authority is prerequisite, never Workshop authority."""
+        self.check_authority(gate, live_item=live_item, issue_ledger=issue_ledger)
+        return self._submit(gate, now=now)
+
+    @staticmethod
+    def check_authority(gate: Gate, *, live_item: dict, issue_ledger: Path) -> None:
+        """Validate linked issue authority before any block or outbox write."""
         if not gate.item_key or not gate.head_sha or not gate.digest:
             raise ValueError("item, head and digest required for a GitHub-linked gate")
         if (live_item.get("item_key"), live_item.get("head_sha"), live_item.get("digest")) != (
@@ -137,7 +143,6 @@ class GateStore:
                     approved = True
         if not approved:
             raise ValueError("issue authority not reconciled for live item")
-        return self._submit(gate, now=now)
 
     def submit(self, gate: Gate, *, now: float | None = None) -> str:
         if gate.item_key is not None:
