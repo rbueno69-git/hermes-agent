@@ -333,6 +333,22 @@ class ToolCallGuardrailController:
         self._turn_web_search_count = 0
         self._turn_subagent_count = 0
 
+    def reset_after_context_loss(self) -> None:
+        """Rearm reads whose bodies were dropped by a committed context rewrite.
+
+        This is not a new turn: failure counters, unrelated no-progress counts,
+        and per-turn tool caps remain in force. A genuine post-boundary loop is
+        still detected from its first call in the new context generation.
+        """
+        for signature in list(self._no_progress):
+            if signature.tool_name in {"skill_view", "read_file"}:
+                del self._no_progress[signature]
+        self._identical_streak_sig = None
+        self._identical_streak_result_hash = ""
+        self._identical_streak_count = 0
+        self._identical_streak_first_call_id = ""
+        self._call_history.clear()
+
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
         return self._halt_decision

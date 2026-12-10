@@ -179,6 +179,51 @@ def test_skill_read_tools_are_idempotent_and_block_repeated_identical_success_ou
         assert blocked.code == "idempotent_no_progress_block"
 
 
+def test_committed_context_loss_rearms_skill_read_without_disabling_loop_protection():
+    controller = ToolCallGuardrailController(ToolCallGuardrailConfig(
+        hard_stop_enabled=True, no_progress_warn_after=2, no_progress_block_after=2,
+    ))
+    skill_args = {"name": "hermes-agent"}
+    other_args = {"category": "mlops"}
+    for tool, args in (("skill_view", skill_args), ("skills_list", other_args)):
+        assert controller.before_call(tool, args).action == "allow"
+        controller.after_call(tool, args, "unchanged", failed=False)
+    controller.reset_after_context_loss()
+    # Only content that may have been lost is rearmed; unrelated counters persist.
+    assert controller.before_call("skill_view", skill_args).action == "allow"
+    controller.after_call("skill_view", skill_args, "unchanged", failed=False)
+    assert controller.before_call("skills_list", other_args).action == "allow"
+    controller.after_call("skills_list", other_args, "unchanged", failed=False)
+    assert controller.before_call("skills_list", other_args).code == "idempotent_no_progress_block"
+    # A true loop after the boundary is still blocked.
+    controller.after_call("skill_view", skill_args, "unchanged", failed=False)
+    assert controller.before_call("skill_view", skill_args).code == "idempotent_no_progress_block"
+
+
+def test_context_loss_does_not_clear_failure_counters():
+    controller = ToolCallGuardrailController(ToolCallGuardrailConfig(
+        hard_stop_enabled=True, exact_failure_block_after=1,
+    ))
+    args = {"name": "broken"}
+    controller.after_call("skill_view", args, '{"error":"missing"}', failed=True)
+    controller.reset_after_context_loss()
+    assert controller.before_call("skill_view", args).code == "repeated_exact_failure_block"
+
+
+def test_read_dedup_boundary_rearms_guardrail_only_with_agent():
+    from agent.conversation_compression import _reset_read_dedup_caches
+    from types import SimpleNamespace
+
+    guard = ToolCallGuardrailController(ToolCallGuardrailConfig(
+        hard_stop_enabled=True, no_progress_block_after=1,
+    ))
+    args = {"name": "hermes-agent"}
+    guard.after_call("skill_view", args, "unchanged", failed=False)
+    assert guard.before_call("skill_view", args).action == "block"
+    _reset_read_dedup_caches("test-context-loss", agent=SimpleNamespace(_tool_guardrails=guard))
+    assert guard.before_call("skill_view", args).action == "allow"
+
+
 def test_mutating_or_unknown_tools_are_not_blocked_for_repeated_identical_success_output_by_default():
     controller = ToolCallGuardrailController(
         ToolCallGuardrailConfig(no_progress_warn_after=2, no_progress_block_after=2)
