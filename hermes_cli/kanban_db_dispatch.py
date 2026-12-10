@@ -2383,6 +2383,47 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
+def _uncommitted_hermes_worktree(workspace: Path) -> bool:
+    """Only a linked worktree of this running Hermes source needs its own PM selection."""
+    from hermes_cli import kanban_db_workspace as workspace_ops
+
+    source = Path(project_root_str())
+    if (not workspace_ops._is_linked_worktree_checkout(workspace)
+            or workspace_ops._git_common_dir(workspace) != workspace_ops._git_common_dir(source)):
+        return False
+    from pm.environments import committed_venv
+    try:
+        return committed_venv(workspace) is None
+    except RuntimeError:
+        return True
+
+
+def _route_invalid_bootstrap_workspace(conn: sqlite3.Connection, task_id: str, workspace: Path) -> bool:
+    """Move the SAME unstarted card to managed scratch; never create a successor."""
+    if not _uncommitted_hermes_worktree(workspace):
+        return False
+    reason = (f"workspace: Hermes source worktree {workspace} has no committed dependency "
+              "environment; worker bootstrap refused before claim. ")
+    with _kb.write_txn(conn):
+        updated = conn.execute(
+            "UPDATE tasks SET workspace_kind='scratch', workspace_path=NULL, branch_name=NULL, "
+            "last_failure_error=? WHERE id=? AND status='ready' AND project_id IS NULL",
+            ((reason + "Routed to managed scratch; prepare source edits in a separate worktree, not the worker CWD.")[:500], task_id),
+        )
+        if updated.rowcount:
+            _kb._append_event(conn, task_id, "workspace_routed", {"reason": reason, "destination": "scratch"})
+            return True
+        blocked = conn.execute(
+            "UPDATE tasks SET status='blocked', last_failure_error=? "
+            "WHERE id=? AND status='ready' AND project_id IS NOT NULL",
+            ((reason + "Project-linked workspace cannot be rerouted automatically; supply a committed environment or re-create as scratch.")[:500], task_id),
+        )
+        if blocked.rowcount:
+            _kb._append_event(conn, task_id, "workspace_blocked", {"reason": reason})
+            return True
+    return False
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2445,6 +2486,19 @@ def _dispatch_lane_task(
             with _kb.write_txn(conn):
                 _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
+
+    # Validate a source worktree before claim/run creation: a broken PM selection
+    # cannot consume card retries or start a worker without owner_admitted.
+    if not dry_run and row["workspace_kind"] == "worktree":
+        # Resolve the candidate before claim so even a newly materialized board
+        # worktree is checked. Existing resolver failures retain their normal path.
+        try:
+            task = _kb.get_task(conn, task_id)
+            candidate, _ = _kbw._resolve_worktree_workspace(task, board=board) if task else (None, None)
+        except Exception:
+            candidate = None
+        if candidate is not None and _route_invalid_bootstrap_workspace(conn, task_id, candidate):
+            return False
 
     def _count_spawn(name: str) -> None:
         # Later rows in this tick respect the per-profile cap; subsequent
@@ -2609,7 +2663,7 @@ def _tick_spawn_budget(
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, workspace_kind FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
