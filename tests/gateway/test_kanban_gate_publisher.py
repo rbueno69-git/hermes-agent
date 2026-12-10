@@ -189,23 +189,6 @@ async def test_foreground_tick_accepts_real_adapter_property_contract(pending, m
 
 
 @pytest.mark.asyncio
-async def test_foreground_tick_records_unrouted_preexisting_block(tmp_path, monkeypatch):
-    path = tmp_path / 'board.db'
-    with connect(path) as db:
-        task = kb.create_task(db, title='preexisting gate', assignee='coder')
-        kb.block_task(db, task, reason='free text not authority', kind='needs_input')
-    monkeypatch.setattr(publisher, 'gate_boards', lambda: [('default', path)])
-    await publisher.publish_gate_tick(SimpleNamespace(adapters={}))
-    await publisher.publish_gate_tick(SimpleNamespace(adapters={}))
-    with connect(path) as db:
-        assert db.execute('SELECT state FROM kanban_gate_reconciliation WHERE task_id=?',
-                          (task,)).fetchone()[0] == 'missing_source_and_route'
-        assert db.execute("SELECT COUNT(*) FROM task_comments WHERE task_id=? AND author='kanban-gate-reconciliation'",
-                          (task,)).fetchone()[0] == 1
-        assert db.execute('SELECT COUNT(*) FROM kanban_gate_outbox').fetchone()[0] == 0
-
-
-@pytest.mark.asyncio
 async def test_native_gate_never_falls_back_to_another_topic(monkeypatch):
     bot = SimpleNamespace(send_message=AsyncMock(side_effect=RuntimeError("topic not found")))
     adapter = object.__new__(TelegramAdapter)

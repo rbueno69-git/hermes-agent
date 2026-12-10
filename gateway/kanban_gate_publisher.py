@@ -29,19 +29,18 @@ def gate_boards() -> list[tuple[str, Any]]:
             seen.add(str(path.resolve()))
             try:
                 with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
-                    db.execute("SELECT 1").fetchone()
+                    exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='kanban_gate_outbox'").fetchone()
             except sqlite3.Error:
                 logger.exception("Kanban gate board inspection failed")
                 continue
-            result.append((slug, path))
+            if exists:
+                result.append((slug, path))
     return result
 
 
 async def publish_gate_tick(runner: Any) -> None:
     """Run on the foreground Gateway notifier even for boards without subscriptions."""
-    from hermes_cli.kanban_gate_reconciliation import reconcile_gates
     for slug, path in gate_boards():
-        reconcile_gates(path, board=slug)
         store = GateStore(path, owner=f"gateway:{id(runner)}", board_slug=slug)
         if store.recover_sending():
             logger.warning("Kanban gate send interrupted; operator reconciliation needed on %s", path)
