@@ -2407,7 +2407,8 @@ def _route_invalid_bootstrap_workspace(conn: sqlite3.Connection, task_id: str, w
     with _kb.write_txn(conn):
         updated = conn.execute(
             "UPDATE tasks SET workspace_kind='scratch', workspace_path=NULL, branch_name=NULL, "
-            "last_failure_error=? WHERE id=? AND status='ready' AND project_id IS NULL",
+            "last_failure_error=? WHERE id=? AND status IN ('ready', 'review') "
+            "AND claim_lock IS NULL AND project_id IS NULL",
             ((reason + "Routed to managed scratch; prepare source edits in a separate worktree, not the worker CWD.")[:500], task_id),
         )
         if updated.rowcount:
@@ -2415,13 +2416,28 @@ def _route_invalid_bootstrap_workspace(conn: sqlite3.Connection, task_id: str, w
             return True
         blocked = conn.execute(
             "UPDATE tasks SET status='blocked', last_failure_error=? "
-            "WHERE id=? AND status='ready' AND project_id IS NOT NULL",
+            "WHERE id=? AND status IN ('ready', 'review') "
+            "AND claim_lock IS NULL AND project_id IS NOT NULL",
             ((reason + "Project-linked workspace cannot be rerouted automatically; supply a committed environment or re-create as scratch.")[:500], task_id),
         )
         if blocked.rowcount:
             _kb._append_event(conn, task_id, "workspace_blocked", {"reason": reason})
             return True
     return False
+
+
+def _preflight_worktree(conn: sqlite3.Connection, row: sqlite3.Row, task_id: str,
+                        *, dry_run: bool, board: Optional[str]) -> bool:
+    if dry_run or row["workspace_kind"] != "worktree":
+        return False
+    try:
+        task = _kb.get_task(conn, task_id)
+        candidate, _ = _kbw._resolve_worktree_workspace(task, board=board) if task else (None, None)
+    except (OSError, RuntimeError, ValueError) as exc:
+        # The normal claimed-workspace path reports resolver errors with retry accounting.
+        _kb._log.warning("Kanban worktree preflight deferred for %s: %s", task_id, exc)
+        return False
+    return candidate is not None and _route_invalid_bootstrap_workspace(conn, task_id, candidate)
 
 
 def _dispatch_lane_task(
@@ -2487,18 +2503,9 @@ def _dispatch_lane_task(
                 _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
 
-    # Validate a source worktree before claim/run creation: a broken PM selection
-    # cannot consume card retries or start a worker without owner_admitted.
-    if not dry_run and row["workspace_kind"] == "worktree":
-        # Resolve the candidate before claim so even a newly materialized board
-        # worktree is checked. Existing resolver failures retain their normal path.
-        try:
-            task = _kb.get_task(conn, task_id)
-            candidate, _ = _kbw._resolve_worktree_workspace(task, board=board) if task else (None, None)
-        except Exception:
-            candidate = None
-        if candidate is not None and _route_invalid_bootstrap_workspace(conn, task_id, candidate):
-            return False
+    # Refuse an invalid source checkout before a claim creates a run/retry.
+    if _preflight_worktree(conn, row, task_id, dry_run=dry_run, board=board):
+        return False
 
     def _count_spawn(name: str) -> None:
         # Later rows in this tick respect the per-profile cap; subsequent
