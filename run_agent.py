@@ -1311,10 +1311,9 @@ class AIAgent(
     def _toolguard_controlled_halt_response(self, decision: ToolGuardrailDecision) -> str:
         # Shown to the user as the reply, so no decision codes; the code stays in result["guardrail"].
         return (
-            f"I stopped retrying because I kept running {decision.tool_name or 'the same tool'} "
-            f"{decision.count} times without making progress. The last result above shows what "
-            "blocked it. Tell me how you'd like to proceed, or send `continue` and I'll try a "
-            "different approach."
+            f"I stopped a repeated {decision.tool_name or 'tool'} call after "
+            f"{decision.count} identical no-progress results. The last result is preserved "
+            "above. This is a tool-loop safety stop, not a request for you to retry it."
         )
 
     def _append_guardrail_observation(self, tool_name: str, function_args: dict, function_result: str, *,

@@ -19,8 +19,31 @@ from agent.agent_runtime_helpers import trailing_continue_intent
 from agent.tool_guardrails import (
     IDENTICAL_RESULT_STUB_MIN_CHARS,
     STALL_GUARD_IDENTICAL_CALL_THRESHOLD,
+    ToolGuardrailDecision,
     ToolCallGuardrailController,
 )
+
+
+def test_controlled_halt_does_not_ask_user_to_retry():
+    # Extract the pure formatter without bootstrapping the real Hermes home.
+    import ast
+    from pathlib import Path
+
+    source = ast.parse((Path(__file__).parents[2] / "run_agent.py").read_text())
+    agent = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == "AIAgent")
+    method = next(n for n in agent.body if isinstance(n, ast.FunctionDef) and n.name == "_toolguard_controlled_halt_response")
+    method.decorator_list = []
+    namespace = {}
+    exec(compile(ast.Module(body=[method], type_ignores=[]), "run_agent.py", "exec"), namespace)
+    decision = ToolGuardrailDecision(
+        action="halt", code="identical_call_streak_halt", tool_name="terminal", count=5,
+    )
+    response = namespace[method.name](object(), decision)
+    assert "terminal" in response
+    assert "5" in response
+    assert "continue" not in response.lower()
+    assert "tell me" not in response.lower()
+    assert "different approach" not in response.lower()
 
 
 def _observe_n(controller, n, tool="web_search", args=None, result="same result"):
