@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -218,6 +220,139 @@ def test_issue_outcome_descendant_inherits_parked_canonical_task(tmp_path, parke
     reconciler.live_reader = lambda _item: _live(head=next_head)
     assert reconciler.reconcile()[0].task_id == canonical
     assert len(_task_rows(tmp_path / "kanban.db")) == 1
+
+
+def test_first_issue_approval_binds_canonical_outcome_through_terminal_completion(tmp_path):
+    """One issue approval remains the authority from its first card to the canonical final result."""
+    from gateway.platforms.base import SendResult
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_notify import add_notify_sub
+    from hermes_cli.kanban_gate import Gate
+    from hermes_cli.kanban_gate_reconciliation import TypedGateSource, reconcile_gates
+
+    class TelegramDestination:
+        def __init__(self):
+            self.sent = []
+            self._clarify_state = {}
+
+        @staticmethod
+        def approval_destination_identity(_clarify_id=None):
+            return "telegram-bot:test"
+
+        async def send_clarify(self, **kwargs):
+            self.sent.append(kwargs)
+            self._clarify_state[kwargs["clarify_id"]] = kwargs["session_key"]
+            return SendResult(success=True, message_id="9069")
+
+    broker_path = tmp_path / "broker.db"
+    kanban_path = tmp_path / "kanban.db"
+    ledger_path = tmp_path / "approvals.jsonl"
+    connect_kanban(kanban_path).close()
+    broker = GitHubApprovalBroker(broker_path, instance_id="first-issue-approval")
+    destination = TelegramDestination()
+    first = ApprovalProposal(ITEM, HEAD, DIGEST)
+    question = (
+        f"Approve issue outcome\nItem: {ITEM}\nHead: {HEAD}\nDigest: {DIGEST}\n"
+        "Risk: bounded\nScope: local\nLimits: no new effects"
+    )
+
+    sent = asyncio.run(broker.request(
+        first, adapter=destination, chat_id="42", question=question,
+        session_key="github:first", authorized_user_id="7",
+    ))
+    decision = broker.resolve_callback(
+        sent.clarify_id, 0, approver="telegram:7", user_id="7", chat_id="42",
+        thread_id=None, message_id="9069", destination_id="telegram-bot:test",
+    )
+    assert decision is not None
+    reconciler = ApprovalDecisionReconciler(
+        broker_path=broker_path, ledger_path=ledger_path, kanban_path=kanban_path,
+        live_reader=lambda _item: LiveContract(ITEM, "open", HEAD, DIGEST, True, kind="issue"),
+    )
+    first_task = reconciler.reconcile()[0].task_id
+
+    with connect_kanban(kanban_path) as board:
+        canonical_task = kb.create_task(
+            board, title="canonical issue outcome",
+            body=f"Single canonical continuation for {ITEM}, approved issue head {HEAD} and contract digest {DIGEST}.",
+            assignee="default", created_by="test", initial_status="running",
+            idempotency_key=(
+                f"github-approved:{ITEM}:{HEAD}:{DIGEST}:isolated-model-access:{'a' * 64}"
+            ), completion_contract="local-only",
+        )
+        board.execute("UPDATE tasks SET status='done' WHERE id=?", (first_task,))
+        board.execute(
+            """INSERT INTO task_runs(task_id,status,started_at,ended_at,outcome,metadata)
+               VALUES(?,'done',1,2,'completed',?)""",
+            (first_task, json.dumps({
+                "duplicate_of": canonical_task, "canonical_continuation": canonical_task,
+                "approved_head": HEAD, "contract_digest": DIGEST,
+                "effects_performed": [], "external_effects_performed": False,
+            })),
+        )
+
+    successor = ApprovalProposal(ITEM, "7" * 40, DIGEST)
+    inherited = broker.try_inherit_successor(
+        successor, question=question.replace(HEAD, successor.head_sha),
+        session_key="github:successor", chat_id="42", authorized_user_id="7",
+        destination_id="telegram-bot:test", thread_id=None, kanban_path=kanban_path,
+        ancestry_checker=lambda item, old, new: (item, old, new) == (ITEM, HEAD, successor.head_sha),
+        issue_outcome=True,
+    )
+    assert inherited is not None and inherited.action == "inherited"
+    reconciler.live_reader = lambda _item: LiveContract(
+        ITEM, "open", successor.head_sha, DIGEST, True, kind="issue")
+    assert reconciler.reconcile()[0].task_id == canonical_task
+
+    with connect_kanban(kanban_path) as board:
+        add_notify_sub(
+            board, task_id=canonical_task, platform="telegram", chat_id="42", user_id="7",
+            notifier_profile="default",
+        )
+        assert kb.block_task(
+            board, canonical_task, reason="same approved issue outcome", kind="needs_input")
+    gate = Gate(
+        task_id=canonical_task, question="Approve the already-approved issue outcome?",
+        choices=("Approve", "Decline"), chat_id="42", user_id="7",
+        destination_id="telegram-bot:test", executor="default", expires_at=time.time() + 3600,
+        scope="incident-loop:issue-outcome", item_key=ITEM,
+        head_sha=successor.head_sha, digest=DIGEST,
+    )
+    source = TypedGateSource(
+        gate, {"item_key": ITEM, "head_sha": successor.head_sha, "digest": DIGEST}, ledger_path)
+    assert reconcile_gates(kanban_path, sources={canonical_task: source}) == {
+        canonical_task: "already_authorized"
+    }
+
+    with connect_kanban(kanban_path) as board:
+        assert board.execute(
+            "SELECT count(*) FROM sqlite_master WHERE name='kanban_gate_outbox'"
+        ).fetchone()[0] == 0
+        assert kb.unblock_task(board, canonical_task, allow_nested=True)
+        assert kb.complete_task(
+            board, canonical_task, result="terminal issue outcome",
+            metadata={"item_key": ITEM, "contract_digest": DIGEST},
+        )
+        terminal = board.execute(
+            "SELECT status,result FROM tasks WHERE id=?", (canonical_task,)
+        ).fetchone()
+    assert tuple(terminal) == ("done", "terminal issue outcome")
+
+    with broker._connect() as authority:
+        binding = authority.execute(
+            "SELECT predecessor_proposal_key,canonical_task_id FROM github_approval_issue_outcomes "
+            "WHERE item_key=?", (ITEM,),
+        ).fetchone()
+        reconciled_tasks = authority.execute(
+            "SELECT task_id FROM github_approval_reconciliations ORDER BY decision_id"
+        ).fetchall()
+        cards = authority.execute(
+            "SELECT count(*) FROM github_approval_proposals WHERE message_id IS NOT NULL"
+        ).fetchone()[0]
+    assert tuple(binding) == (first.canonical_key(), canonical_task)
+    assert [row[0] for row in reconciled_tasks] == [first_task, canonical_task]
+    assert cards == 1
+    assert len(destination.sent) == 1
 
 
 @pytest.mark.parametrize("alteration", ["scope", "digest", "ancestry", "closed", "binding"])

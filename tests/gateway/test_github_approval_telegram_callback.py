@@ -168,7 +168,7 @@ async def test_restart_callback_preserves_original_html_and_removes_buttons(tmp_
 
 
 @pytest.mark.asyncio
-async def test_failed_edit_retries_exact_persisted_resolution_after_restart(tmp_path, monkeypatch):
+async def test_failed_edit_retries_exact_persisted_resolution_after_restart(tmp_path, monkeypatch, caplog):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     proposal = ApprovalProposal("owner/repo#499", "a" * 40, "b" * 64)
     mock_live_approval(monkeypatch, proposal)
@@ -204,7 +204,9 @@ async def test_failed_edit_retries_exact_persisted_resolution_after_restart(tmp_
 
     restarted = default_broker(instance_id="restart")
     assert restarted is not None
+    caplog.clear()  # The initial timeout is a real failure; only the idempotent retry is a no-op.
     assert await restarted.retry_retirements(adapter=fresh) == 1
+    assert await restarted.retry_retirements(adapter=fresh) == 0
     edit.assert_awaited_once_with(
         chat_id="42", message_id=501,
         text="<b>Approve?</b>\n\n— ✅ Approved once by Rogerio &lt;Admin&gt;",
@@ -213,6 +215,7 @@ async def test_failed_edit_retries_exact_persisted_resolution_after_restart(tmp_
     assert verified_broker is not None
     verified = verified_broker.observe(proposal)
     assert verified is not None and verified["retirement_pending"] == 0
+    assert not [record for record in caplog.records if record.levelno >= 40]
 
 
 @pytest.mark.asyncio
