@@ -9,7 +9,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import sqlite3
 import threading
-import time
 
 from persistence import SessionId
 from persistence.conversation.lineage import CompressionChild
@@ -50,48 +49,84 @@ def test_accepted_turns_survive_compression_contention_and_interrupted_worker_re
         db_path = store_location(store.scope)
         assert db_path is not None
         writers_started = threading.Barrier(TURN_COUNT + 2, timeout=10)
+        expected_write_attempts = {
+            *(f"turn-{index:02d}" for index in range(TURN_COUNT)),
+            "compression",
+        }
+        write_attempts = set()
+        write_attempted = threading.Condition()
+        sqlite_contention_seen = threading.Event()
+        writer_context = threading.local()
+        execute_write = holder._execute_write
+        sleep_before_write_retry = holder._sleep_before_write_retry
         accepted = []
         accepted_lock = threading.Lock()
         compression_tails = []
 
+        def instrumented_execute_write(fn, *args, **kwargs):
+            label = getattr(writer_context, "label", None)
+            if label is not None:
+                with write_attempted:
+                    write_attempts.add(label)
+                    write_attempted.notify_all()
+            return execute_write(fn, *args, **kwargs)
+
+        def instrumented_sleep_before_write_retry(*args, **kwargs):
+            if getattr(writer_context, "label", None) is not None:
+                sqlite_contention_seen.set()
+            return sleep_before_write_retry(*args, **kwargs)
+
+        monkeypatch.setattr(holder, "_execute_write", instrumented_execute_write)
+        monkeypatch.setattr(
+            holder, "_sleep_before_write_retry", instrumented_sleep_before_write_retry
+        )
+
         def admit(index):
             writers_started.wait()
-            row, created = store.admissions.admit(
-                epoch=epoch,
-                principal_id="pressure-user",
-                session_id="turn-owner",
-                request_id=f"turn-{index:02d}",
-                payload={"text": f"accepted-{index:02d}"},
-            )
+            writer_context.label = f"turn-{index:02d}"
+            try:
+                row, created = store.admissions.admit(
+                    epoch=epoch,
+                    principal_id="pressure-user",
+                    session_id="turn-owner",
+                    request_id=writer_context.label,
+                    payload={"text": f"accepted-{index:02d}"},
+                )
+            finally:
+                writer_context.label = None
             assert created
             with accepted_lock:
                 accepted.append(row)
 
         def compress_repeatedly():
             writers_started.wait()
+            writer_context.label = "compression"
             current = "compression-root"
-            for index in range(COMPRESSION_COUNT):
-                lock_holder = f"compressor-{index}"
-                assert store.coordination.try_acquire_compression_lock(
-                    session_id=current, holder=lock_holder, ttl_seconds=30
-                )
-                watermark = get_active_message_watermark(holder, current)
-                tail = f"accepted-compression-tail-{index}"
-                append_message(holder, current, role="user", content=tail)
-                compression_tails.append(tail)
-                child = f"compression-child-{index}"
-                store.lineage.publish_compression_child(
-                    current,
-                    CompressionChild(session_id=SessionId(child), source="test"),
-                    [NewMessage.from_live({
-                        "role": "assistant",
-                        "content": f"compressed summary {index}",
-                    })],
-                    compression_lock_holder=lock_holder,
-                    watermark=watermark,
-                )
-                current = child
-            return current
+            try:
+                for index in range(COMPRESSION_COUNT):
+                    lock_holder = f"compressor-{index}"
+                    assert store.coordination.try_acquire_compression_lock(
+                        session_id=current, holder=lock_holder, ttl_seconds=30
+                    )
+                    watermark = get_active_message_watermark(holder, current)
+                    tail = f"accepted-compression-tail-{index}"
+                    append_message(holder, current, role="user", content=tail)
+                    compression_tails.append(tail)
+                    child = f"compression-child-{index}"
+                    store.lineage.publish_compression_child(
+                        current,
+                        CompressionChild(session_id=SessionId(child), source="test"),
+                        [NewMessage.from_live({
+                            "role": "assistant",
+                            "content": f"compressed summary {index}",
+                        })],
+                        compression_lock_holder=lock_holder,
+                        watermark=watermark,
+                    )
+                    current = child
+                return current
+            finally:
+                writer_context.label = None
 
         # Hold the only writer slot before releasing all real writers together.
         with closing(sqlite3.connect(db_path, timeout=0)) as blocker:
@@ -100,15 +135,14 @@ def test_accepted_turns_survive_compression_contention_and_interrupted_worker_re
                 turns = [pool.submit(admit, index) for index in range(TURN_COUNT)]
                 compression = pool.submit(compress_repeatedly)
                 writers_started.wait()
-                # Long enough that every path reaches SQLite, short enough to stay below
-                # the production write patience.  Polling makes the injection deterministic.
-                deadline = time.monotonic() + 2
-                while time.monotonic() < deadline:
-                    if all(not future.done() for future in turns) and not compression.done():
-                        break
-                    time.sleep(0.005)
-                assert all(not future.done() for future in turns)
-                assert not compression.done()
+                # Do not release the external lock until every submitted operation has
+                # entered the holder's write path and the serialized writer has observed
+                # SQLite's lock and entered its retry path.
+                with write_attempted:
+                    assert write_attempted.wait_for(
+                        lambda: write_attempts == expected_write_attempts, timeout=10
+                    ), write_attempts
+                assert sqlite_contention_seen.wait(timeout=5)
                 blocker.commit()
                 for future in turns:
                     future.result(timeout=20)
@@ -158,18 +192,48 @@ def test_accepted_turns_survive_compression_contention_and_interrupted_worker_re
             "SELECT request_id,status,outcome,json_extract(payload_json,'$.text') "
             "FROM session_admissions ORDER BY request_id"
         )
+        expected_interrupted = {f"turn-{index:02d}" for index in range(0, TURN_COUNT, 6)}
         assert len(rows) == TURN_COUNT
         assert [row[0] for row in rows] == [f"turn-{index:02d}" for index in range(TURN_COUNT)]
-        assert all(row[1] == "terminal" for row in rows)
+        assert [(row[1], row[2]) for row in rows] == [
+            ("terminal", "interrupted" if row[0] in expected_interrupted else "completed")
+            for row in rows
+        ]
         assert [row[3] for row in rows] == [f"accepted-{index:02d}" for index in range(TURN_COUNT)]
-        assert len(interrupted) == TURN_COUNT // 6
+        assert interrupted == expected_interrupted
+        accepted_by_request = {row.request_id: row for row in accepted}
+        assert set(accepted_by_request) == {row[0] for row in rows}
+        for request_id, admission in accepted_by_request.items():
+            terminal = store.admissions.get(admission_id=admission.admission_id)
+            assert (terminal.status, terminal.outcome) == (
+                "terminal",
+                "interrupted" if request_id in expected_interrupted else "completed",
+            )
+            persisted = store.admissions.settled_result(admission_id=admission.admission_id)
+            if request_id in expected_interrupted:
+                assert persisted is None
+            else:
+                assert persisted is not None
+                assert persisted.record == terminal
+                assert persisted.result == {"request_id": request_id}
 
         assert compression_tip == f"compression-child-{COMPRESSION_COUNT - 1}"
-        assert len(compression_tails) == COMPRESSION_COUNT
-        for tail in compression_tails:
-            assert holder._read_one(
-                "SELECT COUNT(*) FROM messages WHERE content=?", (tail,)
-            )[0] >= 1, tail
+        expected_lineage = (
+            SessionId("compression-root"),
+            *(SessionId(f"compression-child-{index}") for index in range(COMPRESSION_COUNT)),
+        )
+        lineage = store.lineage.resume_lineage_ids(SessionId(compression_tip))
+        assert lineage == expected_lineage
+        active_transcript = store.messages.display_generations(
+            SessionId(compression_tip), lineage
+        )
+        assert [
+            row.message.content
+            for row in active_transcript
+            if row.message.content.startswith("accepted-compression-tail-")
+        ] == compression_tails == [
+            f"accepted-compression-tail-{index}" for index in range(COMPRESSION_COUNT)
+        ]
         assert holder._read_one(
             "SELECT COUNT(*) FROM sessions WHERE id LIKE 'compression-child-%'"
         )[0] == COMPRESSION_COUNT
