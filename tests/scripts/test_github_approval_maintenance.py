@@ -206,6 +206,8 @@ def test_approved_issue_same_digest_is_not_replayed_on_changed_head(tmp_path, mo
     ledger.write_text(json.dumps({"proposal_key": old.canonical_key(), "status": "approved_terminal",
                                   "work_item": item, "contract_digest_sha256": old.contract_digest_sha256,
                                   "decision": "Approve"}) + "\n")
+    # Historical append-only ledger includes blank separators; never treat them as decisions.
+    ledger.write_text("\n" + ledger.read_text() + "   \n")
     module.BROKER, module.LEDGER = broker.path, ledger
     module.CHANGES, module.CURSOR = tmp_path / "changes.jsonl", tmp_path / "cursor.json"
     module.SNAPSHOT, module.LOCK = tmp_path / "snapshot.json", tmp_path / "lock"

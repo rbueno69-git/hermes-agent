@@ -143,6 +143,8 @@ def has_approved_issue_contract(item_key: str, envelope: dict) -> bool:
         return False
     with LEDGER.open(encoding="utf-8-sig") as handle:
         for line in handle:
+            if not line.strip():
+                continue
             record = json.loads(line)
             if (isinstance(record, dict) and record.get("proposal_key") in keys
                     and record.get("work_item") == item_key
