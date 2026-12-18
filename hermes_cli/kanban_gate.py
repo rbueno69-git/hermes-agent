@@ -255,7 +255,7 @@ class GateStore:
                 if gate.scope == "incident-loop" or gate.scope.startswith("incident-loop:"):
                     # Decision and admission commit together: replay cannot unblock
                     # again or create a second executor for the canonical task.
-                    if not kb.unblock_task(db, gate.task_id, allow_nested=True):
+                    if not kb.unblock_task(db, gate.task_id, allow_nested=True, by_owner=True):
                         raise RuntimeError("canonical gate task could not be resumed")
                     continuation = gate.task_id
                 else:

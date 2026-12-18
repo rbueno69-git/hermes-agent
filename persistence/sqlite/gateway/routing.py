@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 import sqlite3
 import time
 from collections.abc import Iterable, Mapping
@@ -28,14 +29,31 @@ from ..conversation.sessions import session_record
 from ._local_lineage import hand_off_conversations, moved_receipts
 from ._routes import (
     _COMPRESSION_LINEAGE_CTE, _ORPHAN_CONTIGUITY_DONORS_SQL, _ORPHAN_LINEAGE_DONOR_SQL, _ORPHANS_SQL,
-    _PEER_BY_KEY_SQL, _PEER_BY_TUPLE_SQL, ROUTE_RETIRED_SQL, apply_telegram_topic_migration, fence_shared_routes,
-    route_retired_params,
+    _PEER_BY_KEY_SQL, _PEER_BY_TUPLE_SQL, RETIRED_PREFIX, ROUTE_FENCE_PREFIX, ROUTE_RETIRED_SQL,
+    apply_telegram_topic_migration, fence_shared_routes, route_retired_params,
 )
 
 __all__ = ["SQLiteRoutingRepository"]
 
 # caplog tests pin the "hermes_state" logger name.
 logger = logging.getLogger("hermes_state")
+
+_SESSION_ID_TEXT = re.compile(r'"session_id"\s*:\s*"([^"\\]*)"')
+
+
+def _retired_session_ids(conn) -> set[str]:
+    """Every id a retirement marker or route fence names (a fence key is ``<prefix><namespace>:<id>``)."""
+    own = {r[0][len(RETIRED_PREFIX):] for r in conn.execute(
+        "SELECT key FROM state_meta WHERE key GLOB ?", (RETIRED_PREFIX + '*',))}
+    fenced = {r[0][len(ROUTE_FENCE_PREFIX):].partition(':')[2] for r in conn.execute(
+        "SELECT key FROM state_meta WHERE key GLOB ?", (ROUTE_FENCE_PREFIX + '*',))}
+    return own | fenced
+
+
+def _may_name(entry_json: str, session_ids: set[str]) -> bool:
+    """False only when *entry_json* surely names none of *session_ids*; ``ROUTE_RETIRED_SQL`` decides the rest."""
+    named = _SESSION_ID_TEXT.findall(entry_json)
+    return len(named) != entry_json.count('"session_id"') or not session_ids.isdisjoint(named)
 
 
 class SQLiteRoutingRepository:
@@ -116,15 +134,28 @@ class SQLiteRoutingRepository:
                 for k, v in entries.items() if k and v]
 
         def _do(conn):
-            conn.execute("DELETE FROM gateway_routing WHERE scope = ?", (routing_scope,))
-            if rows:
-                conn.executemany(
-                    "INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at) "
-                    "SELECT :scope, :key, :entry, :now WHERE NOT " + ROUTE_RETIRED_SQL,
-                    rows)
-            kept = {r[0] for r in conn.execute(
-                "SELECT session_key FROM gateway_routing WHERE scope = ?", (routing_scope,))}
-            return {row['key'] for row in rows} - kept
+            # Only the difference is written: the index holds thousands of routes and one save usually
+            # changes one, so rewriting it all held the writer for seconds and stalled worker receipts.
+            stored = {r[0]: r[1] for r in conn.execute(
+                "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))}
+            wanted = {row['key'] for row in rows}
+            conn.executemany("DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?",
+                             [(routing_scope, key) for key in stored if key not in wanted])
+            retired = _retired_session_ids(conn)
+            changed = [row for row in rows if stored.get(row['key']) != row['entry']]
+            # An unchanged route retired since its last save still has to go; only one naming a marked id can be.
+            suspect = [row for row in rows if stored.get(row['key']) == row['entry']
+                       and _may_name(row['entry'], retired)] if retired else []
+            conn.executemany("DELETE FROM gateway_routing WHERE scope = :scope AND session_key = :key AND "
+                             + ROUTE_RETIRED_SQL, [*suspect, *(row for row in changed if row['key'] in stored)])
+            conn.executemany(
+                "INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at) "
+                "SELECT :scope, :key, :entry, :now WHERE NOT " + ROUTE_RETIRED_SQL +
+                " ON CONFLICT(scope, session_key) DO UPDATE SET "
+                "entry_json = excluded.entry_json, updated_at = excluded.updated_at", changed)
+            return {row['key'] for row in (*suspect, *changed) if conn.execute(
+                "SELECT 1 FROM gateway_routing WHERE scope = ? AND session_key = ?",
+                (routing_scope, row['key'])).fetchone() is None}
         with translated():
             holder = self._store.holder()
             return holder._execute_write(_do)

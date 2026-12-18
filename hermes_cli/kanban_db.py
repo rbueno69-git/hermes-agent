@@ -39,6 +39,7 @@ from hermes_cli.kanban_db_task_validation import (
     normalize_workspace_request as _normalize_workspace_request,
     validate_model_override as _validate_model_override,
 )
+from hermes_cli.kanban_loop_hold import RELEASED_EVENT, LoopHoldError, release_payload
 from utils import unlink_files_older_than
 _log = logging.getLogger(__name__)
 
@@ -3576,6 +3577,11 @@ def promote_task(
             f"`hermes kanban unlink <parent_id> {task_id}`)"
         )
 
+    try:
+        release_payload(conn, task_id, limit=BLOCK_RECURRENCE_LIMIT, now=int(time.time()))
+    except LoopHoldError as held:
+        return False, str(held)
+
     if dry_run:
         return True, None
 
@@ -3621,14 +3627,25 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str, *, allow_nested: bool = False) -> bool:
+def _admit_loop_release(conn, task_id: str, *, new_fact: Optional[str] = None, by_owner: bool = False) -> None:
+    """Raise unless a task held by the block-loop breaker may be released now; records why it was."""
+    released = release_payload(conn, task_id, limit=BLOCK_RECURRENCE_LIMIT, now=int(time.time()),
+                               new_fact=new_fact, by_owner=by_owner)
+    if released is not None:
+        _append_event(conn, task_id, RELEASED_EVENT, released)
+
+
+def unblock_task(conn: sqlite3.Connection, task_id: str, *, allow_nested: bool = False,
+                 new_fact: Optional[str] = None, by_owner: bool = False) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
     when that is where it left off), closing any leaked run first.
 
     ``allow_nested`` composes the unblock with a durable gate decision in one transaction.
+    A task held by the block-loop breaker raises ``LoopHoldError`` without a ``new_fact``.
     """
     now = int(time.time())
     with write_txn(conn, allow_nested=allow_nested):
+        _admit_loop_release(conn, task_id, new_fact=new_fact, by_owner=by_owner)
         resume_status = (
             _resume_status_from_events(conn, task_id)
             if _task_status(conn, task_id) == "blocked"
@@ -3802,6 +3819,7 @@ def invalidate_descendants_for_parent_reopen(
 def specify_triage_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, assignee: Optional[str] = None, author: Optional[str] = None,
+    new_fact: Optional[str] = None, by_owner: bool = False,
 ) -> bool:
     """Update title/body/assignee (when given) and move ``triage -> todo`` in one
     txn; False when not in triage. Lands in ``todo`` (not ``ready``) so parent
@@ -3817,6 +3835,7 @@ def specify_triage_task(
         ).fetchone()
         if existing is None:
             return False
+        _admit_loop_release(conn, task_id, new_fact=new_fact, by_owner=by_owner)
         sets: list[str] = ["status = 'todo'"]
         params: list[Any] = []
         changed_fields: list[str] = []

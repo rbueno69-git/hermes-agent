@@ -77,6 +77,11 @@ def call_off_event_loop(fn, *args, **kwargs):
         return pool.submit(context.run, fn, *args, **kwargs).result()
 
 
+# A gateway mid-checkpoint or under a long write answers late, not never; the owner's own transcript
+# write patience is 60 s, so a shorter wait killed workers whose receipt was about to land.
+RECEIPT_TIMEOUT_SECONDS = 60
+
+
 class _OwnerLink:
     """One owner WebSocket and the only thread that reads it. Events the owner broadcasts to every
     transport are discarded as they arrive, idle or not: left queued, websockets' bounded receive
@@ -194,7 +199,7 @@ class WorkerRPC:
                     self._drop()
                     link = self._connection()
                     link.send(request_id, message)
-                response = link.receive(20)
+                response = link.receive(RECEIPT_TIMEOUT_SECONDS)
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()
@@ -336,7 +341,13 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             try:
                 while self.journal['pending']:
                     entry = self.journal['pending'][0]
-                    result = self.rpc('worker.persist', **self.scope, **entry)
+                    try:
+                        result = self.rpc('worker.persist', **self.scope, **entry)
+                    except TimeoutError:
+                        # Outcome unknown. The owner stores one receipt per (execution, sequence, digest) and
+                        # returns it for an exact replay, so this resend cannot apply the write twice.
+                        logger.warning('worker receipt timed out; replaying sequence %s once', entry['sequence'])
+                        result = self.rpc('worker.persist', **self.scope, **entry)
                     candidate = dict(self.journal, pending=self.journal['pending'][1:])
                     candidate = self._compression_receipt_journal(candidate, result)
                     self._save(candidate)

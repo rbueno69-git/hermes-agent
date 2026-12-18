@@ -29,6 +29,7 @@ from hermes_cli.kanban_output import (
     _task_to_dict,
 )
 from hermes_cli.kanban_boards import _dispatch_boards
+from hermes_cli.kanban_loop_hold import LoopHoldError
 from hermes_cli.kanban_ops import (
     _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_tail, _cmd_watch,
 )
@@ -1017,6 +1018,17 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
         return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", lambda tid: f"cannot schedule {tid}")
 
 
+def _release(conn, tid: str, new_fact: Optional[str]) -> bool:
+    """Unblock *tid*; with a new fact also leave ``triage``, keeping title and body as written."""
+    try:
+        if new_fact and (task := kb.get_task(conn, tid)) and task.status == "triage":
+            return kb.specify_triage_task(conn, tid, new_fact=new_fact)
+        return kb.unblock_task(conn, tid, new_fact=new_fact)
+    except LoopHoldError as held:
+        print(held, file=sys.stderr)
+        return False
+
+
 def _cmd_unblock(args: argparse.Namespace) -> int:
     if os.environ.get("HERMES_KANBAN_TASK"):
         return _err("kanban unblock is orchestrator-only; workers must hand off their assigned task")
@@ -1026,8 +1038,9 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     reason = _stripped_or_none(getattr(args, "reason", None))
     author = _profile_author() if reason else None
     suffix = f": {reason}" if reason else ""
+    new_fact = _stripped_or_none(getattr(args, "new_fact", None))
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
+        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: _release(conn, tid, new_fact))
         return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
                            lambda tid: f"cannot unblock {tid} (not blocked/scheduled?)")
 

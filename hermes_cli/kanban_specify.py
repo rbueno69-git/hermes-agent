@@ -16,11 +16,13 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.kanban_loop_hold import LoopHoldError, release_payload
 
 from utils import env_int
 
@@ -127,6 +129,10 @@ def _load_triage_task(task_id: str) -> tuple[Optional[kb.Task], str]:
     """``(task, "")`` when the task exists and is in triage, else ``(None, reason)``."""
     with kbc.connect_closing() as conn:
         task = kb.get_task(conn, task_id)
+        try:
+            release_payload(conn, task_id, limit=kb.BLOCK_RECURRENCE_LIMIT, now=int(time.time()))
+        except LoopHoldError as held:  # before spending an LLM call on a task that cannot move
+            return None, str(held)
     if task is None:
         return None, "unknown task id"
     if task.status != "triage":
