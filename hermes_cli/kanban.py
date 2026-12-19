@@ -29,7 +29,7 @@ from hermes_cli.kanban_output import (
     _task_to_dict,
 )
 from hermes_cli.kanban_boards import _dispatch_boards
-from hermes_cli.kanban_loop_hold import LoopHoldError
+from hermes_cli.kanban_loop_hold import LoopHoldError, owner_reply
 from hermes_cli.kanban_ops import (
     _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_tail, _cmd_watch,
 )
@@ -1019,11 +1019,14 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
 
 
 def _release(conn, tid: str, new_fact: Optional[str]) -> bool:
-    """Unblock *tid*; with a new fact also leave ``triage``, keeping title and body as written."""
+    """Unblock *tid*; with a new fact or the owner's reply also leave ``triage``, keeping title and body as written."""
     try:
-        if new_fact and (task := kb.get_task(conn, tid)) and task.status == "triage":
-            return kb.specify_triage_task(conn, tid, new_fact=new_fact)
-        return kb.unblock_task(conn, tid, new_fact=new_fact)
+        reply = owner_reply(conn, tid, kb.kanban_home())
+        if reply:
+            print(f"{tid}: released by the owner's reply (message {reply})")
+        if (new_fact or reply) and (task := kb.get_task(conn, tid)) and task.status == "triage":
+            return kb.specify_triage_task(conn, tid, new_fact=new_fact, by_owner=bool(reply))
+        return kb.unblock_task(conn, tid, new_fact=new_fact, by_owner=bool(reply))
     except LoopHoldError as held:
         print(held, file=sys.stderr)
         return False

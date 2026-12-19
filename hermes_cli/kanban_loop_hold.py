@@ -9,11 +9,16 @@ one per cooldown. An owner decision (native gate, dashboard) is itself the new f
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+from contextlib import closing
+from pathlib import Path
 from typing import Optional
 
 RELEASED_EVENT = "loop_released"
 RELEASE_COOLDOWN_SECONDS = 24 * 3600
+_BLOCK_EVENTS = ("blocked", "block_loop_detected")
+_GO_AHEAD = re.compile(r"\s*`?(t_[0-9a-f]+)\s*:\s*(?:pode seguir|resolvido)\b(?!\s*\?)", re.I)
 
 
 class LoopHoldError(ValueError):
@@ -22,6 +27,40 @@ class LoopHoldError(ValueError):
 
 def _normalized(fact: object) -> str:
     return " ".join(str(fact or "").split()).casefold()
+
+
+def owner_reply(conn: sqlite3.Connection, task_id: str, home: Path) -> Optional[int]:
+    """Id of the owner's own Telegram reply releasing *task_id*, sent after its last block.
+
+    The loop alert offers ``<task>: pode seguir`` / ``<task>: resolvido``. Only a message that came from the
+    platform and opens with that reply counts: internal notices share the user role, and quoted text is not
+    the owner's. A later block makes the reply stale, so one reply releases one time.
+    """
+    marks = ",".join("?" * len(_BLOCK_EVENTS))
+    since = conn.execute(
+        f"SELECT MAX(created_at) FROM task_events WHERE task_id = ? AND kind IN ({marks})",
+        (task_id, *_BLOCK_EVENTS)).fetchone()[0]
+    if since is None:
+        return None
+    for db in (home / "state.db", *sorted(home.glob("profiles/*/state.db"))):
+        if not db.is_file():
+            continue
+        try:
+            with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as state:
+                rows = state.execute(
+                    "SELECT m.id, m.content FROM sessions s JOIN messages m ON m.session_id = s.id "
+                    "WHERE s.source = 'telegram' AND s.chat_type = 'dm' AND m.timestamp > ? AND m.role = 'user' "
+                    "AND m.platform_message_id IS NOT NULL AND m.display_kind IS NULL", (since + 1,)).fetchall()
+        except sqlite3.Error:
+            continue  # an unreadable history never releases
+        for message_id, content in rows:
+            text = str(content or "")
+            if text.startswith("[Replying to"):
+                text = text.rsplit('"]', 1)[-1]
+            reply = _GO_AHEAD.match(text)
+            if reply and reply.group(1).lower() == task_id.lower():
+                return int(message_id)
+    return None
 
 
 def release_payload(
