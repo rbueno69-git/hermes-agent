@@ -2,6 +2,8 @@
 import json
 import time
 
+import pytest
+
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_connect import connect
 from hermes_cli.kanban_db_notify import add_notify_sub
@@ -102,3 +104,39 @@ def test_plain_needs_input_never_infers_decision_from_reason(tmp_path, monkeypat
     assert result.get('ok'), result
     with connect(path) as db:
         assert db.execute("SELECT 1 FROM sqlite_master WHERE name='kanban_gate_outbox'").fetchone() is None
+
+
+def _block_with_chat(path, chat_id):
+    with connect(path) as db:
+        task = kb.create_task(db, title='intake contract', assignee='coder')
+        # The GitHub intake records the chat only, never the user.
+        add_notify_sub(db, task_id=task, platform='telegram', chat_id=chat_id, notifier_profile='default')
+    return task, json.loads(_handle_block({
+        'task_id': task, 'reason': 'input', 'kind': 'needs_input',
+        'decision': {'question': 'Resume?', 'scope': 'incident-loop', 'destination_id': 'telegram-bot:9',
+                     'expires_at': time.time() + 3600}}))
+
+
+def test_private_chat_without_user_id_is_answerable_only_by_its_owner(tmp_path, monkeypatch):
+    path = tmp_path / 'board.db'
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(path))
+    task, result = _block_with_chat(path, '42')
+    key = result.get('gate_key')
+    assert key, result
+    store = GateStore(path, owner='gateway')
+    assert store.claim(key)
+    store.delivery(key, success=True, message_id='88', bound=True, destination_id='telegram-bot:9')
+    assert store.resolve(key, 0, user_id='7', chat_id='42', message_id='88', destination_id='telegram-bot:9') is None
+    with connect(path) as db:
+        assert kb.get_task(db, task).status == 'blocked'
+    assert store.resolve(key, 0, user_id='42', chat_id='42', message_id='88', destination_id='telegram-bot:9') == task
+
+
+@pytest.mark.parametrize('chat_id', ['-42', '-1001234', '@canal', '0'])
+def test_shared_chat_without_user_id_never_names_a_decider(tmp_path, monkeypatch, chat_id):
+    path = tmp_path / 'board.db'
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(path))
+    task, result = _block_with_chat(path, chat_id)
+    assert 'exactly one' in str(result).lower(), result
+    with connect(path) as db:
+        assert kb.get_task(db, task).status != 'blocked'
