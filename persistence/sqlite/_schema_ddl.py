@@ -273,6 +273,11 @@ CREATE TABLE IF NOT EXISTS session_admissions (
 );
 CREATE INDEX IF NOT EXISTS session_admissions_pending
     ON session_admissions(target_session_id, status, seq);
+-- Worker adoption searches live admissions within a generation and owner epoch.
+-- Without this prefix the OR lineage probe scans the entire admissions table
+-- under the single SQLite writer mutex, starving every concurrent session write.
+CREATE INDEX IF NOT EXISTS idx_session_admissions_worker_link
+    ON session_admissions(generation, owner_epoch, status, seq);
 -- Cron run history finds a job's unified-runtime runs by the scheduler principal's request ids
 -- (``cron:<job>:<execution>``); without this a lookup walked
 -- every cron admission of every job. Partial: interactive turns, the bulk of admissions, pay
