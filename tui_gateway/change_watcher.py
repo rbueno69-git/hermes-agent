@@ -495,6 +495,9 @@ def _broadcast_watched_changes(now: float | None = None, clock=None) -> None:
     """One pass: recompute due signatures, broadcast events whose signature moved.
     First sighting seeds silently so a gateway boot never fires a refresh storm. A signature
     that took ``cost`` seconds is not recomputed for ``max(interval, cost * _WATCH_COST_RATIO)``."""
+    # Cost is measured on the clock ``now`` comes from: a caller that passes its own ``now`` without
+    # its clock has no common time base, so its watches are not priced.
+    priced = clock is not None or now is None
     clock = time.monotonic if clock is None else clock
     now = clock() if now is None else now
     for event, (interval, sig_fn, payload_fn, *diff_fn) in _CHANGE_WATCHES.items():
@@ -505,7 +508,7 @@ def _broadcast_watched_changes(now: float | None = None, clock=None) -> None:
             sig = sig_fn()
         except Exception:
             sig = _SIG_FAILED
-        cost = max(0.0, clock() - started)
+        cost = max(0.0, clock() - started) if priced else 0.0
         _change_checked_at[event] = now + max(0.0, cost * _WATCH_COST_RATIO - interval)
         if sig is _SIG_FAILED:
             continue
