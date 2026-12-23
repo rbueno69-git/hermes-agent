@@ -149,6 +149,10 @@ class WorkerRPC:
         if discovery.state == 'ready' and discovery.endpoint is not None:
             self.endpoint = discovery.endpoint
         elif discovery.state != 'draining' or self.endpoint is None:
+            # Keep the sticky failure code stable, but record the bounded discovery verdict.
+            # A control timeout, a stopped owner and a profile mismatch need different repairs.
+            logger.warning('worker owner discovery refused: state=%s reason=%s',
+                           discovery.state, discovery.reason_code)
             raise WorkerPersistenceError('owner_unavailable')
         from hermes_cli.gateway_runtime import control_home_for
         endpoint = self.endpoint

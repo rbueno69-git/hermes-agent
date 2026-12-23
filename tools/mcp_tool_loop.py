@@ -205,16 +205,23 @@ def _signal_reconnect_and_wait(server_name: str, srv: Any, *, op_description: st
 
 
 def _ensure_mcp_loop():
-    """Start the background loop thread if not running. The loop/thread handles live on the ORIGIN
-    module (tests read and reset ``tools.mcp_tool._mcp_loop``), so they are written there."""
+    """Start the MCP loop and wait until it can accept discovery work.
+
+    Holding the lock through startup prevents a second caller from replacing a newly
+    created loop whose thread has not entered run_forever yet.
+    """
     from tools import mcp_tool as _origin
     with _core._lock:
         if _origin._mcp_loop is not None and _origin._mcp_loop.is_running():
             return
         loop = _origin._mcp_loop = asyncio.new_event_loop()
         loop.set_exception_handler(_mcp_loop_exception_handler)
+        ready = threading.Event()
+        loop.call_soon(ready.set)
         _origin._mcp_thread = threading.Thread(target=loop.run_forever, name="mcp-event-loop", daemon=True)
         _origin._mcp_thread.start()
+        if not ready.wait(timeout=30):
+            raise RuntimeError("MCP event loop failed to start within 30 seconds")
 
 
 def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:

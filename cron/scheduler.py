@@ -2028,6 +2028,12 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
     max_iteration_summary = is_max_iteration_handoff(result)
     if result.get("failed") is True or (result.get("completed") is False and not max_iteration_summary):
         raise RuntimeError(result.get("error") or final_response_text or "agent reported failure")
+    # A ``pre_llm_call`` plugin veto (e.g. a skill held back by a prompt-injection scan) ends the turn
+    # with no model call: the job did none of its work. Delivering the veto text as the reply would
+    # record ``last_status`` "ok" for a run that never happened, so fail it with that text instead.
+    from agent.turn_context import PRE_LLM_BLOCK_EXIT_REASON
+    if turn_exit_reason == PRE_LLM_BLOCK_EXIT_REASON:
+        raise RuntimeError(final_response_text or "prompt blocked by a pre_llm_call plugin")
     if max_iteration_summary:
         logger.warning(
             "Job '%s' reached the iteration limit but produced a final fallback response; "

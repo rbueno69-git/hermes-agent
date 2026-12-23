@@ -1,6 +1,7 @@
 """SessionDB write phases: local mutex patience and post-commit maintenance."""
 from contextlib import contextmanager
 import logging
+import re
 import sqlite3
 import sys
 import threading
@@ -13,6 +14,8 @@ logger = logging.getLogger("hermes_state")
 _OWNER_LOG_INTERVAL_S = 30.0
 _owner_log_lock = threading.Lock()
 _owner_logged_at: dict[str, float] = {}
+_SAFE_OPERATION = re.compile(r"[a-z][a-z_.]{0,63}\Z")
+_RECEIPT_PHASES = frozenset({"epoch", "assignment", "receipt_lookup", "handler", "receipt_insert", "execution_update", "revision_update", "terminal_compaction"})
 
 
 class WriterMutexTimeout(sqlite3.OperationalError):
@@ -63,6 +66,32 @@ def describe_site(site) -> str:
     return " -> ".join(parts) or "?"
 
 
+def mark_receipt_phase(db, operation: str, phase: str) -> None:
+    """Publish a bounded, payload-free phase while this thread owns the writer mutex."""
+    owner = getattr(db, "_writer_owner", None)
+    if owner is None or owner[0] != threading.current_thread().name or phase not in _RECEIPT_PHASES:
+        return
+    name, site, since = owner[:3]
+    label = operation if _SAFE_OPERATION.fullmatch(operation) else "unknown"
+    db._writer_owner = (name, site, since, f"operation={label} phase={phase}")
+
+
+@contextmanager
+def tracked_writer_mutex(db, site):
+    """Name non-write users of the writer connection while they hold its mutex.
+
+    A read-pool fallback or PASSIVE checkpoint can otherwise look like an untracked
+    writer during a timeout. Preserve the outer owner if called re-entrantly.
+    """
+    with db._lock:
+        previous = getattr(db, "_writer_owner", None)
+        db._writer_owner = (threading.current_thread().name, site, time.monotonic())
+        try:
+            yield
+        finally:
+            db._writer_owner = previous
+
+
 @contextmanager
 def writer_mutex_until(lock, deadline, *, db=None, site=None):
     """Do not let an observation or lease renewal queue forever behind another writer.
@@ -98,8 +127,9 @@ def _log_writer_owner(db, waiter_site) -> None:
     if owner is None:
         holder = "an untracked holder (a read served on the writer connection, a checkpoint or maintenance)"
     else:
-        name, site, since = owner
-        holder = f"thread {name!r} in {describe_site(site)} (held for {now - since:.1f}s)"
+        name, site, since = owner[:3]
+        phase = f" {owner[3]}" if len(owner) > 3 else ""
+        holder = f"thread {name!r} in {describe_site(site)} (held for {now - since:.1f}s{phase})"
     logger.warning(
         "%s: in-process writer mutex unavailable within write patience for %s on thread %r; held by %s. "
         "Not a foreign SQLite writer; the refused write is retried or deferred by its caller. "

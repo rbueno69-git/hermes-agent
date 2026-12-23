@@ -24,7 +24,8 @@ logger = logging.getLogger(__name__)
 
 
 def register_timeout_notice(
-    runner, approval_data: dict, *, command: str, card_message_id: Optional[str]) -> None:
+    runner, approval_data: dict, *, command: str, card_message_id: Optional[str],
+    reminder: Optional[dict] = None) -> None:
     """Arm a settle hook that posts the timed-out notice for ``approval_data['request_id']``.
 
     ``runner`` is the ``TurnRunner`` (for ``_ctx`` and ``_schedule``); ``card_message_id`` is the
@@ -44,24 +45,81 @@ def register_timeout_notice(
     if timeout_s is None:
         timeout_s = approval_timeout_seconds()
     flagged = approval_data.get("description") or ea_default_reason_text()
+    cards = [card_message_id] if card_message_id else []
+    active = True
+    loop = getattr(runner._ctx, "_loop_for_step", None)
+    timer = None
+
+    async def send_reminder() -> None:
+        # A late transport ACK is not evidence that the first card was seen. Re-issue
+        # the same request, not a second approval or an extension of its deadline.
+        nonlocal active
+        if not active or not _is_pending(session_key, request_id):
+            return
+        adapter = runner._ctx._status_adapter
+        try:
+            result = await adapter.send_exec_approval(
+                request_id=request_id,
+                **{**reminder, "description": f"Still pending (original deadline). {reminder['description']}"})
+        except Exception:
+            logger.warning("Exec approval reminder send failed (request_id=%s, session=%s)",
+                           request_id, session_key, exc_info=True)
+            return
+        if not getattr(result, "success", False) or not getattr(result, "message_id", None):
+            logger.warning("Exec approval reminder not delivered (request_id=%s, session=%s)", request_id, session_key)
+            return
+        message_id = result.message_id
+        logger.info("Exec approval reminder delivered (message_id=%s, request_id=%s, session=%s)",
+                    message_id, request_id, session_key)
+        if not active or not _is_pending(session_key, request_id):
+            await _edit_card(adapter, runner._ctx._status_chat_id, message_id,
+                             "Approval resolved or expired; this card cannot authorize execution.", command)
+        else:
+            cards.append(message_id)
+
+    if reminder and loop is not None and timeout_s > 2:
+        def arm() -> None:
+            nonlocal timer
+            if active:
+                timer = loop.call_later(timeout_s / 2, lambda: runner._schedule(
+                    send_reminder(), "Approval reminder scheduling error"))
+        loop.call_soon_threadsafe(arm)
 
     def settle(reason: str) -> None:
-        if reason != "timeout":
-            return  # answered / interrupted / notify_failed already produced their own feedback
+        nonlocal active
+        active = False
+        if timer is not None:
+            loop.call_soon_threadsafe(timer.cancel)
         # Same guard as every other late notice in TurnRunner: after /stop, /new or a restart the
         # turn is over and this chat belongs to a newer run — do not edit or post into it.
         still_current = getattr(runner._ctx, "_run_still_current", None)
         if callable(still_current) and not still_current():
             return
-        runner._schedule(
-            _post_timeout_notice(runner._ctx, command, card_message_id, timeout_s, flagged),
-            "Approval timeout notice scheduling error")
+        if reason == "timeout":
+            runner._schedule(
+                _post_timeout_notice(runner._ctx, command, cards, timeout_s, flagged),
+                "Approval timeout notice scheduling error")
+        elif reminder and cards:
+            runner._schedule(_retire_cards(runner._ctx, cards), "Approval card retirement scheduling error")
 
     register_gateway_settle(session_key, request_id, settle)
 
 
+def _is_pending(session_key: str, request_id: str) -> bool:
+    from tools import approval
+    with approval._lock:
+        return any(entry.data.get("request_id") == request_id and entry.result is None
+                   for entry in approval._gateway_queues.get(session_key, ()))
+
+
+async def _retire_cards(ctx, cards: list[str]) -> None:
+    for message_id in tuple(cards):
+        await _edit_card(ctx._status_adapter, ctx._status_chat_id, message_id,
+                         "Approval resolved; this card cannot authorize execution.", "")
+
+
 async def _post_timeout_notice(
-        ctx, command: str, card_message_id: Optional[str], timeout_s: int, reason: str = "") -> None:
+        ctx, command: str, card_message_id: Optional[str] | list[str], timeout_s: int, reason: str = "") -> None:
     from gateway.run import _interim_metadata
 
     from gateway.bot_peer_notices import automatic_notices_allowed
@@ -73,8 +131,11 @@ async def _post_timeout_notice(
     metadata = _interim_metadata(ctx._status_thread_metadata)
     try:
         # Plain markdown, not the card's platform markup: ``edit_message`` re-formats it itself.
-        if card_message_id and await _edit_card(adapter, ctx._status_chat_id, card_message_id, notice, command, reason):
-            return
+        cards = card_message_id if isinstance(card_message_id, list) else [card_message_id] if card_message_id else []
+        if cards:
+            results = [await _edit_card(adapter, ctx._status_chat_id, mid, notice, command, reason) for mid in tuple(cards)]
+            if all(results):
+                return
         await adapter.send(ctx._status_chat_id, notice, metadata=metadata)
     except Exception:
         logger.debug("Approval timeout notice failed", exc_info=True)
@@ -104,7 +165,9 @@ async def _edit_card(adapter, chat_id: str, message_id: str, notice: str, comman
     if edit is None:
         return False
     try:
-        result = await edit(chat_id, message_id, _timed_out_card_body(adapter, chat_id, notice, command, reason))
+        options = {"finalize": True} if getattr(adapter, "supports_exec_approval_reminders", False) else {}
+        result = await edit(chat_id, message_id, _timed_out_card_body(adapter, chat_id, notice, command, reason),
+                            **options)
     except Exception:
         logger.debug("Approval card edit failed; sending the notice as a new message", exc_info=True)
         return False
