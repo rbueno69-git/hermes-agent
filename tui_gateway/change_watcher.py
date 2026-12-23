@@ -477,22 +477,37 @@ _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]]
 # trailing edge included (a floored change keeps its old signature, re-fires later).
 _CHANGE_BROADCAST_FLOOR_S = {"sessions.changed": 2.0, "platforms.changed": 5.0, "groups.changed": 1.0}
 
+_SIG_FAILED = object()
 _change_sigs: dict[str, Any] = {}
 _change_checked_at: dict[str, float] = {}
 _change_broadcast_at: dict[str, float] = {}
 
+# A watch may spend at most 1/N of its own wall time computing its signature. The watcher thread
+# shares the GIL with the event loop and the store's writer thread: on a long-lived host the
+# sessions digest walks every sessions row in Python (19k rows, ~0.35 s measured on 22/12/2026),
+# and a gateway that writes state.db every second moves the DB/WAL mtime on every pass, so the
+# "stat-only" guard never holds and the 0.5 s watch kept one core busy for nobody. Pricing each
+# watch by its measured cost bounds that share without changing what a cheap watch sees.
+_WATCH_COST_RATIO = 20.0
 
-def _broadcast_watched_changes(now: float | None = None) -> None:
+
+def _broadcast_watched_changes(now: float | None = None, clock=None) -> None:
     """One pass: recompute due signatures, broadcast events whose signature moved.
-    First sighting seeds silently so a gateway boot never fires a refresh storm."""
-    now = time.monotonic() if now is None else now
+    First sighting seeds silently so a gateway boot never fires a refresh storm. A signature
+    that took ``cost`` seconds is not recomputed for ``max(interval, cost * _WATCH_COST_RATIO)``."""
+    clock = time.monotonic if clock is None else clock
+    now = clock() if now is None else now
     for event, (interval, sig_fn, payload_fn, *diff_fn) in _CHANGE_WATCHES.items():
         if now - _change_checked_at.get(event, -interval) < interval:
             continue
-        _change_checked_at[event] = now
+        started = clock()
         try:
             sig = sig_fn()
         except Exception:
+            sig = _SIG_FAILED
+        cost = max(0.0, clock() - started)
+        _change_checked_at[event] = now + max(0.0, cost * _WATCH_COST_RATIO - interval)
+        if sig is _SIG_FAILED:
             continue
         if event not in _change_sigs:
             _change_sigs[event] = sig

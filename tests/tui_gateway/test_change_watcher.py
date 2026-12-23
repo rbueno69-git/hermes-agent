@@ -543,3 +543,36 @@ def test_a_skill_installed_in_another_sessions_repo_broadcasts_skills_changed(wa
         assert "/workspace-only" in sc.get_skill_commands()
     finally:
         reset_session_cwd(token)
+
+
+def test_expensive_signature_is_recomputed_at_most_its_cost_share(watcher_home, monkeypatch):
+    """A watch whose signature costs ``c`` seconds is not recomputed for ``c * _WATCH_COST_RATIO``.
+    Regression for 22/12/2026: the sessions digest took ~0.35 s over 19k rows and state.db moved
+    every second, so the 0.5 s watch held the GIL most of the time and starved the event loop."""
+    clock = [0.0]
+    calls = []
+
+    def expensive_sig():
+        calls.append(clock[0])
+        clock[0] += 0.4  # the walk itself
+        return len(calls)
+
+    monkeypatch.setattr(server, "_CHANGE_WATCHES", {"sessions.changed": (0.5, expensive_sig, dict)})
+    for _ in range(100):
+        server._broadcast_watched_changes(clock=lambda: clock[0])
+        clock[0] += 0.5
+
+    wall = clock[0]
+    spent = 0.4 * len(calls)
+    assert spent <= wall / server._WATCH_COST_RATIO * 1.5
+    assert len(calls) >= 2  # still watched, only less often
+
+
+def test_cheap_signature_keeps_its_interval(watcher_home, monkeypatch):
+    clock = [0.0]
+    calls = []
+    monkeypatch.setattr(server, "_CHANGE_WATCHES", {"cron.changed": (1.0, lambda: calls.append(1), dict)})
+    for _ in range(10):
+        server._broadcast_watched_changes(clock=lambda: clock[0])
+        clock[0] += 1.0
+    assert len(calls) == 10
