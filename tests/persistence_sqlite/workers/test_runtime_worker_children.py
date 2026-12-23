@@ -1,6 +1,8 @@
 """Owner-reserved delegated children of a worker execution (#141793): the owner mints every child,
 caps them, scopes their writes to their own row, and retires them with their parent."""
 import os
+import logging
+import threading
 from functools import partial
 
 import psutil
@@ -91,6 +93,43 @@ def test_owner_restart_retires_in_flight_children_instead_of_recovering_them(led
     assert get_session(holder, child_sid)['end_reason'] == 'agent_close'
     with pytest.raises(AuthorityRefusal, match='stale_generation|stale_epoch'):
         _child_append(holder, replacement, {'execution_id': child_eid, 'session_id': child_sid}, 1, 'late')
+
+
+def test_slow_receipt_reports_operation_and_handler_phase_without_payload(ledger, caplog):
+    from persistence.sqlite._state.write import WriterMutexTimeout
+    holder, epoch = ledger
+    entered, release = threading.Event(), threading.Event()
+    outcome = []
+
+    def handler(db, conn, sid, payload):
+        entered.set()
+        assert release.wait(5)
+        return {'value': payload['secret']}
+
+    def run():
+        try:
+            outcome.append(apply_worker_receipt(
+                holder, epoch=epoch, execution_id='worker', session_id='parent', generation=0,
+                sequence=1, operation='child.reserve', payload={'secret': 'private-fixture-marker'},
+                handlers={'child.reserve': handler}))
+        except BaseException as exc:
+            outcome.append(exc)
+
+    writer = threading.Thread(target=run, name='receipt-holder')
+    writer.start()
+    try:
+        assert entered.wait(5)
+        with caplog.at_level(logging.WARNING, logger='hermes_state'), pytest.raises(WriterMutexTimeout):
+            holder._execute_write(lambda conn: None, patience_s=0.05)
+    finally:
+        release.set()
+        writer.join(5)
+    assert not writer.is_alive()
+    assert outcome == [{'value': 'private-fixture-marker'}]
+    lines = [r.getMessage() for r in caplog.records if 'writer mutex' in r.getMessage()]
+    assert len(lines) == 1, lines
+    assert 'child.reserve' in lines[0] and 'phase=handler' in lines[0]
+    assert 'private-fixture-marker' not in lines[0]
 
 
 def test_depth_cap_profile_and_an_early_child_finish_settle_the_child_row(ledger):

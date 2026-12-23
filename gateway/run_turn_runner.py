@@ -837,7 +837,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     # learns the command did NOT run (only the TUI registered a settle hook).
                     register_timeout_notice(
                         self, approval_data, command=cmd,
-                        card_message_id=getattr(fut.result(timeout=0), "message_id", None))
+                        card_message_id=getattr(fut.result(timeout=0), "message_id", None),
+                        reminder=dict(chat_id=ctx._status_chat_id, command=cmd, session_key=ctx.session_key or "",
+                                      description=desc, metadata=ctx._status_thread_metadata, **flags)
+                        if getattr(adapter, "supports_exec_approval_reminders", False) else None)
                     return
                 if outcome == "ambiguous":
                     # Timeout ≠ failure: the card may have posted with a late ack. The prompt

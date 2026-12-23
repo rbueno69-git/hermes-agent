@@ -25,6 +25,20 @@ def _refusing_proxy():
     return server, seen
 
 
+def test_worker_rpc_refusal_logs_bounded_discovery_reason(monkeypatch, tmp_path, caplog):
+    import pytest
+    from agent import runtime_session_store as store
+    from hermes_cli import gateway_runtime
+
+    monkeypatch.setattr(gateway_runtime, 'discover_gateway_endpoint',
+                        lambda home, timeout: SimpleNamespace(
+                            state='inaccessible', endpoint=None, reason_code='control_timeout'))
+    with pytest.raises(store.WorkerPersistenceError, match='owner_unavailable'):
+        store.WorkerRPC(tmp_path)._connection()
+    assert 'state=inaccessible reason=control_timeout' in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
 def test_worker_rpc_reaches_loopback_owner_with_proxy_env(monkeypatch, tmp_path):
     from websockets.sync.server import serve
     from agent import runtime_session_store as store

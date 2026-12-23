@@ -165,11 +165,15 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
         raise AuthorityRefusal('invalid_params')
     digest = admission_fingerprint(canonical_target=session_id,
                                   payload={'operation': operation, 'payload': json.loads(encoded)})
+    from .._state.write import mark_receipt_phase
     def write(conn):
+        mark_receipt_phase(holder, operation, 'epoch')
         _epoch(conn, epoch)
+        mark_receipt_phase(holder, operation, 'assignment')
         row = worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest)
         if row['owner_epoch'] != epoch:
             raise AuthorityRefusal('stale_epoch')
+        mark_receipt_phase(holder, operation, 'receipt_lookup')
         old = conn.execute('SELECT * FROM worker_receipts WHERE execution_id=? AND sequence=?',
                            (execution_id, sequence)).fetchone()
         if old is not None:
@@ -185,19 +189,24 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
             raise AuthorityRefusal('invalid_params')
         # Each SQLite retry gets fresh rows; rolled-back annotations must not escape.
         changes = conn.total_changes
+        mark_receipt_phase(holder, operation, 'handler')
         result = handlers[operation](holder, conn, session_id, json.loads(encoded))
         # The CAS fence moves only when the handler changed durable state (or the execution
         # closes): a read-only receipt (context, history, lineage, lifecycle) must not make a
         # client's mutation built on the pre-read revision fail revision_conflict.
         changed = conn.total_changes != changes or operation == 'execution.finish'
+        mark_receipt_phase(holder, operation, 'receipt_insert')
         conn.execute('INSERT INTO worker_receipts(execution_id,sequence,payload_digest,result_json) VALUES(?,?,?,?)',
                      (execution_id, sequence, digest, json.dumps(result, ensure_ascii=True, allow_nan=False)))
+        mark_receipt_phase(holder, operation, 'execution_update')
         conn.execute("UPDATE worker_executions SET last_sequence=?,status=? WHERE execution_id=?",
                      (sequence, 'terminal' if operation == 'execution.finish' else 'running', execution_id))
         if changed:
+            mark_receipt_phase(holder, operation, 'revision_update')
             conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (session_id,))
         if operation == 'execution.finish':
             from ._runtime_workers import compact_terminal_receipts
+            mark_receipt_phase(holder, operation, 'terminal_compaction')
             compact_terminal_receipts(conn, execution_id)
         return result
     return holder._execute_write(write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)

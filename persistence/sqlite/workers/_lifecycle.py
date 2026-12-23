@@ -109,8 +109,13 @@ def worker_next_title(holder, conn, session_id, payload):
         raise AuthorityRefusal('permission_denied')
     match = _NUMBERED_TITLE_RE.match(candidate)
     base = match.group(1) if match else candidate
-    rows = conn.execute("SELECT title FROM sessions WHERE title=? OR title LIKE ? ESCAPE '\\'",
-                        (base, f'{escape_like(base)} #%')).fetchall()
+    prefix = f'{base} #'
+    rows = conn.execute(
+        "SELECT title FROM sessions WHERE title=? UNION ALL "
+        "SELECT title FROM sessions INDEXED BY idx_sessions_title_nocase "
+        "WHERE title COLLATE NOCASE >= ? AND title COLLATE NOCASE < ? "
+        "AND title LIKE ? ESCAPE '\\'",
+        (base, prefix, f'{base} $', f'{escape_like(base)} #%')).fetchall()
     if not rows:
         return {'value': base}
     numbers = [int(m.group(2)) for m in (_NUMBERED_TITLE_RE.match(row['title']) for row in rows) if m]

@@ -89,6 +89,30 @@ def test_write_patience_bounds_local_mutex_wait(db, operation):
     assert "locked" in str(errors[0]).lower()
 
 
+def test_fallback_reader_is_attributed_when_it_holds_writer_mutex(db, monkeypatch, caplog):
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(db, '_checkout_read_conn', lambda: None)
+
+    def read_on_writer():
+        with db._read_ctx() as conn:
+            entered.set()
+            release.wait(5)
+            assert conn.execute('SELECT 1').fetchone()[0] == 1
+
+    reader = threading.Thread(target=read_on_writer, name='fallback-reader')
+    reader.start()
+    assert entered.wait(5)
+    try:
+        with caplog.at_level(logging.WARNING, logger='hermes_state'), pytest.raises(WriterMutexTimeout):
+            _refresh_shaped_write(db)
+    finally:
+        release.set()
+        reader.join(5)
+    assert not reader.is_alive()
+    assert '_holder:StoreHolder._read_ctx' in caplog.text
+    assert 'untracked holder' not in caplog.text
+
+
 def test_uncontended_writes_still_commit_and_return_values(db):
     touch_session_activity(db, "owned", 123.0, description="receiving stream response")
     row = get_session(db, "owned")
