@@ -570,6 +570,48 @@ def test_active_pr_guard_resumes_only_after_typed_budget_exhaustion(
         assert kbd.check_respawn_guard(conn, generic) == "active_pr"
 
 
+def _backdate_latest_run(conn, tid, seconds=30):
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE task_runs SET ended_at = ended_at - ? WHERE id = "
+            "(SELECT MAX(id) FROM task_runs WHERE task_id = ?)", (seconds, tid))
+
+
+def test_active_pr_guard_resumes_card_unblocked_after_its_run_asked(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The approved merge/deploy of a card's own PR must spawn: block -> decision -> unblock.
+    Evidence quoting the PR after the decision does not re-arm the guard; a crash does."""
+    import hermes_cli.config as cfgmod
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {})
+    pr_comment = "Opened https://github.com/example/repo/pull/939 for approval."
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="approved PR", assignee="worker")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None
+        kb.add_comment(conn, tid, author="worker", body=pr_comment)
+        assert kb.block_task(conn, tid, reason="needs merge decision", kind="needs_input",
+                             expected_run_id=claimed.current_run_id)
+        _backdate_latest_run(conn, tid)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+        assert kb.unblock_task(conn, tid)
+        assert kbd.check_respawn_guard(conn, tid) is None
+        kb.add_comment(conn, tid, author="ops", body="Decision recorded for " + pr_comment)
+        assert kbd.check_respawn_guard(conn, tid) is None
+        assert tid in [s[0] for s in kbd.dispatch_once(conn, dry_run=True).spawned]
+
+        # The resumed run dies: duplicate-PR protection is back until someone decides again.
+        assert kb.claim_task(conn, tid) is not None
+        assert not kbd._record_task_failure(
+            conn, tid, error="worker exceeded max runtime",
+            outcome="timed_out", release_claim=True, end_run=True)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
 def _backdate_comments(conn, tid, seconds=60):
     """Second-granularity timestamps: make the PR comment older than the
     handoff that follows it in the same test."""

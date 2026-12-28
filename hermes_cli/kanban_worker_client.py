@@ -21,7 +21,9 @@ from typing import Optional
 # again is safe: ``kanban.run`` is idempotent per attempt and ``prompt.receipt`` is a read.
 # ``OWNER_WAIT_S`` is the longest the owner may stay silent between answers before the worker
 # gives up (the first ``kanban.run`` answer has its own wait, ``admission_answer_budget``).
-OWNER_WAIT_S = 180.0
+# It must outlast a cold owner start: after a host reboot the gateway took ~185-240 s to answer
+# and 180 s failed every worker the other gateway had just spawned (2026-12-28, four cards).
+OWNER_WAIT_S = 600.0
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
 

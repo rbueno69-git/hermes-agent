@@ -1788,7 +1788,8 @@ def check_respawn_guard(
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
     handoff event followed the comment: the named profile must work on that
-    PR). The review lane skips the last two: they are the *inputs* to a review
+    PR, or the latest run blocked and was unblocked since: the approved card
+    resumes its own PR). The review lane skips the last two: they are the *inputs* to a review
     handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
     passes own those.
     """
@@ -1887,6 +1888,16 @@ def check_respawn_guard(
                    conn, "task_events", task_id, latest_pr_time,
                    "AND kind = 'scheduled_due'", cols=", payload")):
             return None
+        # A run that stopped to ask (``blocked``) and was explicitly unblocked afterwards is the
+        # same contract resuming on ITS OWN PR — typically the approved merge/deploy that only this
+        # card can finish. Keyed on the latest run, not on the PR comment: evidence comments that
+        # quote the PR after the decision must not re-arm the guard. A crash, reclaim or untyped
+        # timeout after the resume becomes the latest run and is guarded again.
+        if latest_run is not None and latest_run["outcome"] == "blocked":
+            blocked_at = _kb._to_epoch(latest_run["ended_at"])
+            if blocked_at is not None and any(_rows_since(
+                    conn, "task_events", task_id, blocked_at, "AND kind = 'unblocked'", strict=True)):
+                return None
         if latest_run is not None and latest_run["outcome"] == "timed_out":
             latest_ended = _kb._to_epoch(latest_run["ended_at"])
             latest_metadata = _kb._json_dict(latest_run["metadata"])
