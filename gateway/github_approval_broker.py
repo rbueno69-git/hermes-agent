@@ -298,6 +298,32 @@ class GitHubApprovalBroker:
             for line in str(question).splitlines()
         )
 
+    def replacing_contract(
+            self, proposal: ApprovalProposal, question: str) -> Optional[tuple[ApprovalProposal, str]]:
+        """The newer contract of this item, when ``proposal`` revives one the owner already moved past.
+
+        A contract replaced in a comment stays in the pull request body, and every push re-reads the
+        body. Without this the old contract supersedes the new one and asks the owner again.
+        """
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT contract_digest_sha256,response,question FROM github_approval_proposals "
+                "WHERE item_key=? AND executor=? ORDER BY created_at DESC,rowid DESC",
+                (proposal.item_key, proposal.executor),
+            ).fetchall()
+        if (not rows or str(rows[0]["contract_digest_sha256"]) == proposal.contract_digest_sha256
+                or rows[0]["response"] not in {None, "Approve"}):
+            return None
+        wanted = self._authority_question(question)
+        if not any(str(row["contract_digest_sha256"]) == proposal.contract_digest_sha256
+                   and self._authority_question(str(row["question"])) == wanted for row in rows[1:]):
+            return None
+        newer = ApprovalProposal(proposal.item_key, proposal.head_sha,
+                                 str(rows[0]["contract_digest_sha256"]), proposal.executor)
+        return newer, "\n".join(
+            f"Head: {proposal.head_sha}" if line.startswith("Head: ") else line
+            for line in str(rows[0]["question"]).splitlines())
+
     @staticmethod
     def _matches_external_blocked_task(
         *, block_kind: object, idempotency_key: object, body: object,

@@ -193,3 +193,56 @@ async def test_webhook_carries_pull_requests_but_never_an_issue_head(tmp_path, m
 
     assert result.status == 202 and len(world.telegram.sent) == cards
     assert (result.body["action"] == "inherited") is (cards == 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("published, answered, cards, digest", [
+    (True, True, 2, "e" * 64),    # new contract approved: the push carries it, no card
+    (True, False, 3, "e" * 64),   # new contract still waiting: the card is for the new one
+    (False, True, 3, DIGEST),     # new contract gone from GitHub: ask about the body again
+])
+async def test_push_does_not_revive_a_contract_replaced_in_a_comment(
+        tmp_path, monkeypatch, published, answered, cards, digest):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("gateway.platforms.webhook.web", SimpleNamespace(
+        json_response=lambda body, status=200: SimpleNamespace(status=status, body=body)))
+    monkeypatch.setattr("gateway.platforms.webhook._github_head_is_descendant", lambda *_: True)
+
+    class Reader:
+        def for_digest(self, _item, wanted):
+            return LiveContract(ITEM, "open", HEADS[2], wanted if published else DIGEST, True)
+
+    monkeypatch.setattr(reconciler_module, "IntakeScriptLiveReader", lambda **_: Reader())
+    world = World(tmp_path)
+    world.kanban = kanban_db_path()
+    connect_kanban(world.kanban).close()
+    world.ledger = tmp_path / "github-intake" / "approvals.jsonl"
+    monkeypatch.setattr(broker_module, "default_broker", lambda **_: world.broker)
+    body = {"scope": ["ESTE PR"], "limits": {"contract": "somente leitura"}, "risk": "medio"}
+    comment = {**body, "limits": {"contract": "um commit"}}
+    world.question = lambda head, limits: _github_approval_question(
+        comment if limits == "novo" else body,
+        ApprovalProposal(ITEM, head, "e" * 64 if limits == "novo" else DIGEST))
+    world.finish(await world.ask(HEADS[0]))
+    if answered:
+        await world.ask(HEADS[1], limits="novo", digest="e" * 64)
+    else:
+        await world.broker.request(
+            ApprovalProposal(ITEM, HEADS[1], "e" * 64), adapter=world.telegram, chat_id="42",
+            question=world.question(HEADS[1], "novo"), session_key="s:new", authorized_user_id="7")
+
+    adapter = object.__new__(WebhookAdapter)
+    adapter.gateway_runner = MagicMock()
+    adapter.gateway_runner._authorization_adapter.return_value = world.telegram
+    result = await adapter._handle_github_approval_contract(
+        {"deliver_extra": {"chat_id": "42"},
+         "github_approval": {"schema": "hermes.github-intake.v2", "authorized_user_id": "7"}},
+        {"schema": "hermes.github-intake.v2", "item_key": ITEM, "head_sha": HEADS[2], "digest": DIGEST,
+         "contract_accepted": True, "binding_status": "pending", **body},
+        "pull_request", "route", None, "delivery-3")
+    await world.broker.retry_pending(adapter=world.telegram)
+
+    assert result.status == 202 and len(world.telegram.sent) == cards
+    assert world.broker.observe(ApprovalProposal(ITEM, HEADS[2], digest)) is not None
+    if cards == 3:
+        assert digest in world.telegram.sent[-1]["question"]
