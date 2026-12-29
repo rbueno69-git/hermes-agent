@@ -384,6 +384,8 @@ async def test_issue_completed_approval_suppresses_head_only_card_but_not_new_li
     task = reconciler.reconcile()[0].task_id
     with connect_kanban(kanban) as db:
         db.execute("UPDATE tasks SET status='done' WHERE id=?", (task,))
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("\n" + ledger.read_text() + "\n")
     assert approved_issue_scope(broker.path, new, question=_github_approval_question(payload, new),
                                 ledger_path=tmp_path / "ledger.jsonl", kanban_path=kanban)
     changed = {**payload, "limits": {"contract": "MAY_DELETE_PRODUCTION"}}

@@ -20,6 +20,9 @@ _NONTERMINAL_TASK_STATUSES = frozenset({
     "triage", "todo", "scheduled", "ready", "running", "blocked", "review",
 })
 _TERMINAL_TASK_STATUSES = frozenset({"done", "archived"})
+# Fresh tasks one human approval may open for later commits; past it the owner is asked again, so a
+# task that pushes to its own PR cannot feed itself forever.
+MAX_CARRIED_TASKS = 5
 logger = logging.getLogger(__name__)
 
 
@@ -321,6 +324,33 @@ class GitHubApprovalBroker:
                 and f"Item: `{item_key}`" in lines
                 and f"Contract digest: `{contract_digest_sha256}`" in lines
                 and f"Proposal key: `{proposal_key}`" in lines)
+
+    @classmethod
+    def _is_finished_approved_task(
+        cls, *, status: object, idempotency_key: object, body: object,
+        item_key: str, contract_digest_sha256: str,
+    ) -> bool:
+        """A completed task that carries its own approval identity for this item and contract."""
+        marker = "github-approval:"
+        key = str(idempotency_key or "")
+        return (str(status) == "done" and key.startswith(marker)
+                and cls._matches_parked_approved_task(
+                    idempotency_key=key, body=body, proposal_key=key.removeprefix(marker),
+                    item_key=item_key, contract_digest_sha256=contract_digest_sha256))
+
+    @staticmethod
+    def _carried_tasks(db: sqlite3.Connection, item_key: str, contract_digest_sha256: str,
+                       executor: str) -> int:
+        """Inherited approvals that opened, or are still about to open, a task of their own."""
+        return int(db.execute(
+            """SELECT COUNT(*) FROM github_approval_inheritances i
+               JOIN github_approval_proposals p USING(proposal_key)
+               LEFT JOIN github_approval_decisions d USING(proposal_key)
+               LEFT JOIN github_approval_reconciliations r USING(decision_id)
+               WHERE p.item_key=? AND p.contract_digest_sha256=? AND p.executor=?
+                 AND (r.decision_id IS NULL OR (r.task_id IS NOT NULL AND r.task_id!=i.task_id))""",
+            (item_key, contract_digest_sha256, executor),
+        ).fetchone()[0])
 
     @staticmethod
     def _body_contains_item_key(body: object, item_key: str) -> bool:
@@ -741,11 +771,15 @@ class GitHubApprovalBroker:
         kanban_path: Path,
         ancestry_checker: Callable[[str, str, str], bool],
         issue_outcome: bool = False,
+        carry_finished: bool = False,
     ) -> Optional[RequestOutcome]:
         """Project a proven internal descendant onto the existing approved task.
 
         Inheritance is deliberately narrow: same item/digest/executor and authority text, an
         approved reconciliation whose task is still live, and a caller-proved descendant head.
+        With ``carry_finished`` (pull requests only: an issue's head is just the default branch)
+        a completed task also anchors; the reconciler then opens a fresh task for the new head,
+        at most ``MAX_CARRIED_TASKS`` times per contract.
         Any uncertainty returns ``None`` so the normal human approval path remains fail-closed.
         """
         proposal.validate()
@@ -863,6 +897,7 @@ class GitHubApprovalBroker:
             continuation_key: Optional[str] = None
             external_blocked_anchor = False
             parked_anchor = False
+            finished_anchor = False
             outcome_anchor = bool(binding is not None
                 and str(binding['contract_digest_sha256']) == proposal.contract_digest_sha256
                 and str(binding['executor']) == proposal.executor
@@ -899,6 +934,15 @@ class GitHubApprovalBroker:
                         parked_anchor = self._matches_parked_approved_task(
                             idempotency_key=parked[0], body=parked[1],
                             proposal_key=str(candidate["proposal_key"]),
+                            item_key=proposal.item_key,
+                            contract_digest_sha256=proposal.contract_digest_sha256)
+                    if carry_finished and task is not None and str(task[0]) == "done":
+                        finished = kanban.execute(
+                            "SELECT status,idempotency_key,body FROM tasks WHERE id=?",
+                            (predecessor_task_id,),
+                        ).fetchone()
+                        finished_anchor = self._is_finished_approved_task(
+                            status=finished[0], idempotency_key=finished[1], body=finished[2],
                             item_key=proposal.item_key,
                             contract_digest_sha256=proposal.contract_digest_sha256)
                     if task is not None and str(task[0]) == "blocked":
@@ -941,7 +985,8 @@ class GitHubApprovalBroker:
             if (task is None or (not outcome_anchor and
                     str(task[0]) not in {"ready", "in_progress", "running"}
                     and task_id == predecessor_task_id
-                    and not external_blocked_anchor and not parked_anchor)):
+                    and not external_blocked_anchor and not parked_anchor
+                    and not finished_anchor)):
                 continue
             try:
                 descendant = ancestry_checker(
@@ -967,7 +1012,7 @@ class GitHubApprovalBroker:
                     live_task = kanban_guard.execute(
                         "SELECT status,idempotency_key FROM tasks WHERE id=?", (task_id,)
                     ).fetchone()
-                elif external_blocked_anchor or parked_anchor:
+                elif external_blocked_anchor or parked_anchor or finished_anchor:
                     live_task = kanban_guard.execute(
                         "SELECT status,block_kind,idempotency_key,body FROM tasks WHERE id=?",
                         (task_id,),
@@ -996,9 +1041,16 @@ class GitHubApprovalBroker:
                         proposal_key=predecessor_key,
                         item_key=proposal.item_key,
                         contract_digest_sha256=proposal.contract_digest_sha256))
+                finished_anchor_still_valid = bool(
+                    finished_anchor and live_task is not None
+                    and self._is_finished_approved_task(
+                        status=live_task[0], idempotency_key=live_task[2], body=live_task[3],
+                        item_key=proposal.item_key,
+                        contract_digest_sha256=proposal.contract_digest_sha256))
                 if (live_task is None
                         or (str(live_task[0]) not in {"ready", "in_progress", "running"}
                             and not external_anchor_still_valid
+                            and not finished_anchor_still_valid
                             and not parked_anchor_still_valid and not (outcome_anchor
                                 and str(live_task[0]) in _NONTERMINAL_TASK_STATUSES))
                         or (outcome_anchor and (live_predecessor is None
@@ -1046,6 +1098,12 @@ class GitHubApprovalBroker:
                              ON c.predecessor_proposal_key=p.proposal_key
                            WHERE p.proposal_key=?""", (predecessor_key,)
                     ).fetchone()
+                    if finished_anchor and self._carried_tasks(
+                            db, proposal.item_key, proposal.contract_digest_sha256,
+                            proposal.executor) >= MAX_CARRIED_TASKS:
+                        db.rollback()
+                        logger.info("Carried approval limit reached for %s", proposal.item_key)
+                        return None
                     succession = db.execute(
                         "SELECT 1 FROM github_approval_item_successions "
                         "WHERE predecessor_item_key=?",
