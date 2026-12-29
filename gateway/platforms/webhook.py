@@ -1192,6 +1192,22 @@ class WebhookAdapter(BasePlatformAdapter):
                     if (not live.accepted or live.contract_digest_sha256 != proposal.contract_digest_sha256
                             or (live.kind != "issue" and live.head_sha != proposal.head_sha)):
                         return _json_error("GitHub approval contract changed; retry live intake", 503)
+                    newer = (broker.replacing_contract(proposal, question)
+                             if event_type == "pull_request" and live.kind == "pull_request" else None)
+                    if newer is not None:
+                        try:
+                            current = await asyncio.to_thread(
+                                digest_reader if callable(digest_reader) else reader,
+                                *((proposal.item_key, newer[0].contract_digest_sha256)
+                                  if callable(digest_reader) else (proposal.item_key,)))
+                        except Exception:
+                            logger.exception("[webhook] Replacing GitHub contract verification unavailable")
+                            return _json_error("GitHub live approval verification unavailable", 503)
+                        # Still published and accepted on GitHub: the replaced contract stays retired.
+                        if (current.state == "open" and current.accepted
+                                and current.contract_digest_sha256 == newer[0].contract_digest_sha256
+                                and current.head_sha == proposal.head_sha):
+                            proposal, question = newer
                     from hermes_constants import get_process_hermes_home
                     from hermes_cli.kanban_db import kanban_db_path
                     from gateway.github_approval_reconciler import ApprovalDecisionReconciler
@@ -1237,7 +1253,8 @@ class WebhookAdapter(BasePlatformAdapter):
                             thread_id=str(thread_id) if thread_id is not None else None,
                             kanban_path=kanban_db_path(),
                             ancestry_checker=_github_head_is_descendant,
-                            issue_outcome=event_type == 'issues')
+                            issue_outcome=event_type == 'issues',
+                            carry_finished=live.kind == "pull_request")
                         if inherited is not None:
                             await broker.retire_inherited_cards(inherited, adapter=target)
                     outcome = inherited or broker.admit(

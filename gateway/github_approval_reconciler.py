@@ -33,6 +33,16 @@ _SHA40_RE = re.compile(r"[0-9a-f]{40}\Z")
 _SHA64_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 
+_CARRIED_APPROVAL_NOTE = (
+    "## Approval carried to a later commit\n"
+    "The owner approved this exact contract on an earlier commit of the same pull request, and that "
+    "approval follows its later commits. A commit SHA written inside Scope or Limits names the "
+    "version approved first: a newer head is not by itself a reason to stop or to ask again; work on "
+    "the approved head above. Every other limit still binds. If the new commits need an effect the "
+    "contract does not allow, do not perform it: report it and stop."
+)
+
+
 class ContractRejected(RuntimeError):
     """The pinned validator rejected the current contract as non-executable."""
 
@@ -531,6 +541,8 @@ class ApprovalDecisionReconciler:
                 "GitHub compute is prohibited. Completion contract is local-only.",
             )
         )
+        if row["predecessor_proposal_key"] is not None:
+            body += "\n\n" + _CARRIED_APPROVAL_NOTE
         conn = connect(self.kanban_path)
         try:
             if (ledger_entry is not None
@@ -626,7 +638,15 @@ class ApprovalDecisionReconciler:
                         contract_digest_sha256=str(row["contract_digest_sha256"]),
                     ):
                         return str(inherited["id"])
-                raise RuntimeError("inherited Kanban task binding is no longer live and canonical")
+                from gateway.github_approval_broker import GitHubApprovalBroker
+
+                # The approved work finished before this commit: open a task for the new head.
+                if inherited is None or not GitHubApprovalBroker._is_finished_approved_task(
+                    status=inherited["status"], idempotency_key=inherited["idempotency_key"],
+                    body=inherited["body"], item_key=str(row["item_key"]),
+                    contract_digest_sha256=str(row["contract_digest_sha256"]),
+                ):
+                    raise RuntimeError("inherited Kanban task binding is no longer live and canonical")
             idempotency_key = self._idempotency_key(row)
             existing = conn.execute(
                 "SELECT id FROM tasks WHERE idempotency_key=? AND status!='archived' "
@@ -811,6 +831,8 @@ def approved_issue_scope(broker_path: Path, proposal, *, question: str,
         return False
     with ledger_path.open(encoding="utf-8-sig") as handle:
         for line in handle:
+            if not line.strip():  # the live ledger has blank separators; _iter_ledger skips them too
+                continue
             entry = json.loads(line)
             if (isinstance(entry, dict) and entry.get('proposal_key') in candidates
                     and entry.get('work_item') == proposal.item_key
